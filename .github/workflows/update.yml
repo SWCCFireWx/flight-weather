@@ -35,6 +35,8 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}   # always start from the newest saved data
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -59,7 +61,7 @@ jobs:
             if [ -e "$f" ]; then git add "$f"; fi
           done
           git diff --cached --quiet || git commit -m "Update flight weather history"
-          git pull --rebase --autostash
+          git pull --rebase --autostash -X theirs   # if both changed a file, keep this run's copy
           git push
       - name: Package the web page
         if: vars.PUBLISH_SITE == 'yes'
