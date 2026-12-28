@@ -13,7 +13,7 @@ conditions during every scheduled flight window, and writes one workbook.
 
 Downloads are kept in data/ so later runs only fetch the current year.
 """
-import argparse, bisect, csv, functools, gzip, io, json, math, re, subprocess, sys, time
+import argparse, bisect, csv, functools, gzip, io, json, math, os, re, subprocess, sys, time
 import urllib.error, urllib.parse, urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +25,8 @@ OUTPUT = "ABQ_flight_weather_history.xlsx"
 OUTCOME_FILE = "outcomes.xlsx"      # a copy of the workbook with the Outcome column filled in
 FINDINGS = "FINDINGS.md"
 PROGRESS = "PROGRESS.md"
+DASHBOARD = "dashboard.html"
+SITE = Path("site")          # only used when PUBLISH_SITE is yes
 CACHE = Path("data")
 
 # Weekday numbers: Monday=0 ... Friday=4
@@ -721,7 +723,7 @@ def write_progress(years, done, working, start, end, finished=False):
 def publish(message):
     """Commit and push what has arrived so far. A failed push never stops the backfill."""
     git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True)
-    git("add", PROGRESS, *([str(CACHE)] if CACHE.exists() else []))
+    git("add", PROGRESS, *([DASHBOARD] if Path(DASHBOARD).exists() else []), *([str(CACHE)] if CACHE.exists() else []))
     if git("diff", "--cached", "--quiet").returncode == 0:
         return
     git("commit", "-m", message)
@@ -737,6 +739,7 @@ def publish(message):
 
 def backfill(start, end, push):
     years, done = list(range(end.year, start.year - 1, -1)), {}
+    so_far = []
     for y in years:
         write_progress(years, done, y, start, end)
         if push:
@@ -744,6 +747,9 @@ def backfill(start, end, push):
         print(f"\n===== {y}  ({len(done)} of {len(years)} years done) =====", flush=True)
         rows = build_rows(max(start, date(y, 1, 1)), min(end, date(y, 12, 31)))
         n = len(rows) or 1
+        so_far += rows
+        left = len(years) - len(done) - 1
+        write_dashboard(so_far, DASHBOARD, f"Backfill in progress: {len(done) + 1} of {len(years)} years are in. Numbers will change as more years arrive." if left else "")
         gust = max((w["gust"] for q in rows for w in q["sites"].values() if w["gust"] is not None), default=None)
         low = sum(bool(minimum_reasons(q)) for q in rows)
         done[y] = {"n": len(rows), "gust": f"{gust:.0f} kt" if gust is not None else "", "low": low,
@@ -1051,6 +1057,142 @@ def write_weather_workbook(rows, path, start, end):
     wb.close()
 
 
+# ------------------------------------------------------------------ WEB PAGE
+def write_dashboard(rows, path, note="", findings="", hosted=False):
+    """One self-contained web page. Download it and open it in any browser."""
+    out = []
+    for q in sorted(rows, key=lambda q: (q["date"], FL.index(q["flight"]))):
+        w = list(q["sites"].values())
+        v = lambda k, fn: fn([x[k] for x in w if x[k] is not None], default=None)
+        ce, vi, wi, gu = v("ceil", min), v("vis", min), v("wind", max), v("gust", max)
+        i = lambda z: None if z is None else int(z)
+        cat, why, hz = category(ce, vi), minimum_reasons(q), q["hz"]
+        m = q["mid"]
+        out.append([q["date"].isoformat(), FL.index(q["flight"]), f"{q['a']:%H:%M}", 1 if why else 0 if cat else -1, i(ce), vi, i(wi), i(gu),
+                    cat, PATTERNS.index(q["pat"][0]) if q["pat"] else -1, q["pat"][1] if q["pat"] else "",
+                    " ".join(dict.fromkeys(" ".join(x["wx"] for x in w).split())), i(q["snd"][1]["fz"]) if q["snd"] else None,
+                    ", ".join(why), hz["tb"], hz["sev"], int(hz["ts"]), f"{m:%Y%m%d}{m.hour // 3 * 3:02d}"])
+    if not out:
+        return
+    nice = lambda d: f"{d:%b} {d.day}, {d.year}"
+    now = datetime.now(TZ)
+    data = {"rows": out, "flights": FL, "patterns": PATTERNS, "note": note,
+            "built": f"{nice(now)} at {now:%H:%M} Mountain time", "stamp": now.isoformat(timespec="seconds"),
+            "findings": findings, "hosted": hosted, "xlsx": OUTPUT,
+            "start": nice(min(q["date"] for q in rows)), "end": nice(max(q["date"] for q in rows)),
+            "mins": f"a ceiling below {MIN_CEILING_FT:,} ft, visibility below {MIN_VIS_SM} miles, icing to the ground, severe weather, or severe turbulence reported"}
+    Path(path).write_text(PAGE.replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("</", "<\\/")), encoding="utf-8")
+    if hosted:
+        (Path(path).parent / "build.txt").write_text(data["stamp"])
+
+
+def write_site(rows, start, end):
+    """Files for a public web page. Cancellation outcomes are always left out."""
+    kept = [q["out"] for q in rows]
+    for q in rows:
+        q["out"] = ""
+    SITE.mkdir(exist_ok=True)
+    write_weather_workbook(rows, SITE / OUTPUT, start, end)
+    write_findings(rows, SITE / FINDINGS, start, end)
+    write_dashboard(rows, SITE / "index.html", findings=(SITE / FINDINGS).read_text(encoding="utf-8"), hosted=True)
+    for q, o in zip(rows, kept):
+        q["out"] = o
+
+
+PAGE = r'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ABQ flight weather</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e7e4df,#171513);--panel:light-dark(#fff,#22201d);--ink:light-dark(#161412,#f3efe9);--dim:light-dark(#5d5751,#b3aba1);--line:light-dark(#d5d0c8,#3b3732);--hot:light-dark(#c8371e,#e8664c)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Schibsted Grotesk","Helvetica Neue",Arial,sans-serif;overflow-x:clip}
+header,main{max-width:1240px;margin:auto;padding:28px max(4vw,16px)}header{padding-bottom:0}main{padding-top:20px}
+h1{font-size:clamp(30px,4.6vw,50px);line-height:1.06;margin:0 0 10px;max-width:22ch;text-wrap:balance}h2{font-size:21px;line-height:1.2;margin:0 0 4px}
+p{margin:0 0 12px;max-width:70ch}.dim{color:var(--dim)}
+.note{background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:6px;max-width:none}
+.bar{display:flex;flex-wrap:wrap;gap:12px;margin:18px 0}
+label{display:grid;gap:4px;font-size:14px;color:var(--dim)}
+select,input,button{font:inherit;font-size:16px;min-height:44px;padding:6px 12px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink)}
+button{cursor:pointer}:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+section{background:var(--panel);border-radius:8px;padding:22px;margin-bottom:18px}
+.two{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:18px}
+.cols{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:2px 6px;height:270px;margin-top:18px}
+.cols div{display:flex;flex-direction:column;justify-content:flex-end;text-align:center;font-size:13px}
+.cols i{display:block;background:var(--hot);border-radius:4px 4px 0 0;min-height:1px}.cols span{color:var(--dim);border-top:1px solid var(--line);padding-top:4px}
+.row{display:grid;grid-template-columns:9.5em minmax(0,1fr) 7.5em;gap:10px;align-items:center;margin:9px 0;font-size:15px}
+.row i{display:block;height:16px;background:var(--hot);border-radius:0 4px 4px 0;min-width:1px}.row small{color:var(--dim);font-size:13px}
+.scroll{overflow-x:auto}table{border-collapse:separate;border-spacing:2px;width:100%;font-variant-numeric:tabular-nums}
+.heat{min-width:680px;font-size:14px;margin-top:10px}.heat td{text-align:center;padding:5px 2px;border-radius:3px}.heat th{font-weight:600;font-size:13px;color:var(--dim);padding:3px}
+.day{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px}
+.f{border:1px solid var(--line);border-radius:8px;padding:16px}.f h3{margin:0 0 2px;font-size:18px}.f dl{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;margin:10px 0;font-size:15px}.f dt{color:var(--dim)}.f dd{margin:0;text-align:right;overflow-wrap:anywhere}
+.tag{display:inline-block;font-weight:700;padding:2px 9px;border-radius:4px;border:1px solid var(--line);font-size:14px}.tag.bad{background:#b52f18;border-color:#b52f18;color:#fff}a{color:inherit}
+#tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--bg);padding:6px 10px;border-radius:5px;font-size:14px;display:none;z-index:5;max-width:240px}
+@media(max-width:820px){.two{grid-template-columns:minmax(0,1fr)}section{padding:16px}.cols{gap:2px 3px}.row{grid-template-columns:8em minmax(0,1fr) 5.5em}}
+</style></head><body>
+<header><p id="note" class="note" hidden></p><h1 id="head"></h1><p class="dim" id="sub"></p>
+<div class="bar"><label>Show<select id="measure"></select></label><label>Flights<select id="flight"><option value="-1">All flights</option></select></label></div>
+<div class="bar"><button id="dx" hidden>Download Excel workbook</button><button id="df">Download findings</button><button id="dc">Download flights (CSV)</button></div></header>
+<main>
+<div class="two"><section><h2 id="t1">By month</h2><p class="dim">Share of flights, all years together</p><div class="cols" id="months"></div></section>
+<section><h2>By weather pattern</h2><p class="dim">Share of flights under each pattern</p><div id="pats"></div></section></div>
+<section><h2>Every month, year by year</h2><p class="dim">Darker means more flights affected. Hover or tap a cell for the count.</p><div class="scroll"><table class="heat" id="heat"></table></div></section>
+<section><h2>Look up a day</h2><div class="bar"><label>Date<input type="date" id="date"></label><label>&nbsp;<button id="prev">Previous flying day</button></label><label>&nbsp;<button id="next">Next flying day</button></label></div><div class="day" id="day"></div></section>
+<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. Below minimums means <span id="mins"></span>. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
+</main><div id="tip"></div>
+<script>{
+const D=__DATA__;
+const M="Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" "),LONG="January February March April May June July August September October November December".split(" "),$=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+// row: date,flight,takeoff,below,ceil,vis,wind,gust,category,pattern,detail,codes,freezing,why,turbulence,severe,ts,chart
+const R=D.rows,by=new Map();for(const r of R){if(!by.has(r[0]))by.set(r[0],[]);by.get(r[0]).push(r)}
+const days=[...by.keys()].sort(),years=[...new Set(days.map(d=>+d.slice(0,4)))].sort((a,b)=>b-a);
+const T=[["Below minimums","below minimums",r=>r[3]],["Gusts above 35 kt","with gusts above 35 kt",r=>r[7]>35?1:0],["Ceiling below 1,000 ft or visibility below 3 miles","with low ceilings or visibility",r=>/IFR/.test(r[8])&&r[8]!="MVFR"?1:0],["Thunderstorm reported","with a thunderstorm reported",r=>r[16]]];
+$("measure").innerHTML=T.map((t,i)=>`<option value="${i}">${t[0]}</option>`).join("");
+$("flight").innerHTML+=D.flights.map((f,i)=>`<option value="${i}">${esc(f)}</option>`).join("");
+$("mins").textContent=D.mins;if(D.note){$("note").textContent=D.note;$("note").hidden=false}
+const pc=v=>v==null?"":v>0&&v<.0995?(v*100).toFixed(1)+"%":Math.round(v*100)+"%";
+const rate=a=>a[1]?a[0]/a[1]:null;
+function draw(){
+ const t=T[+$("measure").value],f=+$("flight").value,mo=M.map(()=>[0,0]),pa=D.patterns.map(()=>[0,0]),ym={},slot={};
+ for(const r of R){if(r[3]<0)continue;const v=t[2](r),m=+r[0].slice(5,7)-1,y=r[0].slice(0,4);
+  const s=slot[m+"|"+r[1]]??=[0,0];s[0]+=v;s[1]++;
+  if(f>=0&&r[1]!=f)continue;for(const a of [mo[m],r[9]>=0?pa[r[9]]:[0,0],ym[y+"|"+m]??=[0,0]]){a[0]+=v;a[1]++}}
+ const best=Object.entries(slot).filter(([k,a])=>a[1]>=20&&(f<0||k.endsWith("|"+f))).sort((a,b)=>rate(b[1])-rate(a[1]))[0];
+ if(best&&best[1][0]){const [m,g]=best[0].split("|");$("head").textContent=`${LONG[m]} ${D.flights[g].toLowerCase()} flights are most often ${t[1]}: ${pc(rate(best[1]))}`}else $("head").textContent="No flights "+t[1]+" in this data";
+ const tot=mo.reduce((a,b)=>[a[0]+b[0],a[1]+b[1]],[0,0]);
+ $("sub").textContent=`Updated ${D.built}. `+`${tot[0].toLocaleString()} of ${tot[1].toLocaleString()} flights (${pc(rate(tot))||"0%"}), ${D.start} to ${D.end}`;
+ const mx=Math.max(.001,...mo.map(a=>rate(a)||0));
+ $("months").innerHTML=mo.map((a,i)=>`<div data-t="${LONG[i]}: ${a[0]} of ${a[1]} flights"><b>${pc(rate(a))}</b><i style="height:${(rate(a)||0)/mx*205}px"></i><span>${M[i]}</span></div>`).join("");
+ const px=Math.max(.001,...pa.map(a=>rate(a)||0));
+ $("pats").innerHTML=D.patterns.map((p,i)=>pa[i][1]?`<div class="row" data-t="${esc(p)}: ${pa[i][0]} of ${pa[i][1]} flights"><span>${esc(p)}</span><i style="width:${rate(pa[i])/px*100}%"></i><span><b>${pc(rate(pa[i]))}</b> <small>of ${pa[i][1].toLocaleString()}</small></span></div>`:"").join("");
+ const hx=Math.max(.001,...Object.values(ym).filter(a=>a[1]>9).map(rate));
+ $("heat").innerHTML="<thead><tr><th>Year</th>"+M.map(m=>`<th>${m}</th>`).join("")+"</tr></thead><tbody>"+years.map(y=>`<tr><th>${y}</th>`+M.map((m,i)=>{const a=ym[y+"|"+i];if(!a)return"<td></td>";const p=Math.min(1,rate(a)/hx);return`<td data-t="${LONG[i]} ${y}: ${a[0]} of ${a[1]} flights" style="background:color-mix(in oklab,#b52f18 ${Math.round(p*100)}%,var(--panel));${p>.72?"color:#fff":""}">${pc(rate(a))}</td>`}).join("")+"</tr>").join("")+"</tbody>";
+}
+let cur=days[days.length-1];
+function show(d){
+ cur=d;$("date").value=d;const L=by.get(d);
+ $("prev").disabled=d<=days[0];$("next").disabled=d>=days[days.length-1];
+ $("day").innerHTML=L?L.map(r=>{const q=[["Ceiling",r[4]==null?"No data":r[4]>=99999?"None reported":r[4].toLocaleString()+" ft"],["Visibility",r[5]==null?"No data":r[5]+" SM"],["Wind",r[6]==null?"No data":r[6]+" kt"+(r[7]>r[6]?", gusts "+r[7]+" kt":"")],["Category",r[8]],["Pattern",r[10]],["Weather codes",r[11]],["Freezing level",r[12]==null?"":r[12].toLocaleString()+" ft MSL"],["Turbulence report",r[14]],["Severe weather",r[15]]].filter(x=>x[1]);
+  return`<div class="f"><h3>${esc(D.flights[r[1]])}, ${esc(r[2])}</h3><span class="tag ${r[3]==1?"bad":""}">${r[3]==1?"Below minimums: "+esc(r[13]):r[3]==0?"Within minimums":"No data"}</span><dl>${q.map(x=>`<dt>${x[0]}</dt><dd>${esc(x[1])}</dd>`).join("")}</dl><a target="_blank" rel="noopener" href="https://www.wpc.ncep.noaa.gov/archives/web_pages/sfc/sfc_archive_maps.php?arcdate=${r[17].slice(4,6)}/${r[17].slice(6,8)}/${r[17].slice(0,4)}&selmap=${r[17]}&maptype=namussfc">Surface analysis chart</a></div>`}).join(""):"<p>No scheduled flights in the data for this date. Pick a weekday, or use the buttons.</p>";
+}
+$("measure").onchange=$("flight").onchange=draw;$("date").onchange=e=>e.target.value&&show(e.target.value);
+$("prev").onclick=()=>{const p=days.filter(d=>d<cur).pop();p&&show(p)};$("next").onclick=()=>{const n=days.find(d=>d>cur);n&&show(n)};
+$("date").min=days[0];$("date").max=days[days.length-1];
+const tip=$("tip");document.addEventListener("pointermove",e=>{const x=e.target.closest?.("[data-t]");tip.style.display=x?"block":"none";if(x){tip.textContent=x.dataset.t;tip.style.left=Math.min(e.clientX+12,innerWidth-tip.offsetWidth-8)+"px";tip.style.top=Math.max(8,e.clientY-44)+"px"}});
+document.addEventListener("pointerdown",e=>e.target.closest?.("[data-t]")||(tip.style.display="none"));
+const save=(name,text,type)=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),9e3)};
+const cell=v=>{v=String(v??"");return/[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
+$("df").hidden=!D.findings;$("df").onclick=()=>save("ABQ_flight_weather_findings.txt",D.findings,"text/plain");
+$("dc").onclick=()=>save("ABQ_flight_weather_flights.csv","\ufeff"+[["Date","Flight","Takeoff","Below minimums","Which minimum","Lowest ceiling (ft)","Lowest visibility (SM)","Highest wind (kt)","Highest gust (kt)","Flight category","Weather pattern","Pattern detail","Weather codes","Freezing level (ft MSL)","Thunderstorm","Turbulence report","Severe weather"],...R.map(r=>[r[0],D.flights[r[1]],r[2],["No data","No","Yes"][r[3]+1],r[13],r[4]>=99999?"none":r[4],r[5],r[6],r[7],r[8],D.patterns[r[9]],r[10],r[11],r[12],r[16]?"Yes":"",r[14],r[15]])].map(x=>x.map(cell).join(",")).join("\r\n"),"text/csv");
+if(D.hosted&&location.protocol.startsWith("http")){
+ $("dx").hidden=false;$("dx").onclick=()=>{const a=document.createElement("a");a.href=D.xlsx;a.download=D.xlsx;a.click()};
+ setInterval(async()=>{try{const r=await fetch("build.txt?"+Date.now(),{cache:"no-store"});if(r.ok&&(await r.text()).trim()!==D.stamp)location.reload()}catch{}},3e5);
+}
+draw();show(cur);
+}</script></body></html>
+'''
+
+
 def main():
     p = argparse.ArgumentParser(description="ABQ flight weather history")
     p.add_argument("--start", type=date.fromisoformat, default=START)
@@ -1074,6 +1216,11 @@ def main():
     load_outcomes(rows)
     write_weather_workbook(rows, a.output, a.start, a.end)
     write_findings(rows, FINDINGS, a.start, a.end)
+    write_dashboard(rows, DASHBOARD, findings=Path(FINDINGS).read_text(encoding="utf-8"))
+    if os.environ.get("PUBLISH_SITE", "").lower() == "yes":
+        write_site(rows, a.start, a.end)
+    if os.environ.get("GITHUB_ACTIONS"):      # the workflow's last step commits it
+        subprocess.run(["git", "add", DASHBOARD])
     for q in problems:
         print("WARNING, missing:", q)
     print("Done:", a.output)

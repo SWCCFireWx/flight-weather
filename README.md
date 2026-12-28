@@ -10,6 +10,18 @@ Builds `ABQ_flight_weather_history.xlsx`: weather for every scheduled flight win
 4. Open the **Actions** tab, choose **Update flight weather history**, then **Run workflow**. Leave it on **Backfill (watch year by year)** and click the green button.
 5. When it finishes, the workbook is on the repository's main page. Open it and download.
 
+## The web page
+
+`dashboard.html` is a web page with charts, month-by-month tables and a day lookup. GitHub shows its code instead of the page, so open the file there, click **Download raw file**, then double-click the download. It works offline, has download buttons, and can be emailed.
+
+### Optional: a live web address
+
+**The live page is public. Anyone with the address can see the flight times and minimums, even if the repository is private.** Actual cancellations are never included. GitHub offers this for private repositories only on a paid plan such as Pro.
+
+1. **Settings > Pages**: set **Source** to **GitHub Actions**.
+2. **Settings > Secrets and variables > Actions > Variables**: add a repository variable named `PUBLISH_SITE` with the value `yes`.
+3. Run the workflow. The address is shown on **Settings > Pages**. It updates after every run.
+
 ## Watching the backfill
 
 - **Progress page:** open `PROGRESS.md` in the repository and refresh it. Each year is added when it finishes, newest first, with its coverage, highest gust and flights below minimums.
@@ -24,9 +36,9 @@ The workbook is built once, after the last year. If a run stops early, run it ag
 | First year of history | Set 2017 for about 10 years, for example. The workbook starts from that year |
 | Download saved years again | Only needed if a saved year looks wrong |
 
-The monthly update and outcome uploads always use 2011 as the first year. To change that, edit `'2011'` in `update.yml`.
+The weekly update and outcome uploads always use 2011 as the first year. To change that, edit `'2011'` in `update.yml`.
 
-The first run makes about 200 downloads. After that it updates itself on the 3rd of each month and only fetches the current year. If the last step fails with a permission error, go to **Settings > Actions > General > Workflow permissions** and choose **Read and write permissions**.
+The first run makes about 200 downloads. After that it updates itself every Saturday and only fetches the current year. If the last step fails with a permission error, go to **Settings > Actions > General > Workflow permissions** and choose **Read and write permissions**.
 
 ## Or run it on a computer
 
