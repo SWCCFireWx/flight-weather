@@ -1,14 +1,14 @@
 # Backfill progress
 
-`[#-------------------]` **1 of 16 years**
+`[##------------------]` **2 of 16 years**
 
-Updated Dec 28, 2026 at 09:16 Mountain time. Refresh this page to see new years.
+Updated Dec 28, 2026 at 09:18 Mountain time. Refresh this page to see new years.
 
 | Year | Status | Flights | ABQ | Double Eagle | Belen | Balloon | Surface analysis | Highest gust | Below minimums |
 |---|---|---|---|---|---|---|---|---|---|
 | 2026 | Done | 719 | 100% | 99% | 95% | 100% | 100% | 46 kt | 27 |
-| 2025 | Downloading | | | | | | | | |
-| 2024 | Waiting | | | | | | | | |
+| 2025 | Done | 731 | 100% | 100% | 92% | 100% | 100% | 59 kt | 28 |
+| 2024 | Downloading | | | | | | | | |
 | 2023 | Waiting | | | | | | | | |
 | 2022 | Waiting | | | | | | | | |
 | 2021 | Waiting | | | | | | | | |
