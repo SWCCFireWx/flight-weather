@@ -13,7 +13,7 @@ conditions during every scheduled flight window, and writes one workbook.
 
 Downloads are kept in data/ so later runs only fetch the current year.
 """
-import argparse, bisect, csv, functools, gzip, io, json, math, os, re, subprocess, sys, time
+import argparse, bisect, csv, functools, gzip, hashlib, io, json, math, os, re, shutil, subprocess, sys, time
 import urllib.error, urllib.parse, urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -30,12 +30,13 @@ SITE = Path("site")          # only used when PUBLISH_SITE is yes
 CACHE = Path("data")
 
 # Weekday numbers: Monday=0 ... Friday=4
+# "before" and "after" are extra minutes of weather to check around a flight (0 if left out).
 SCHEDULE = {
-    "Morning":   {"days": [0, 1, 2, 3, 4], "start": (10, 0), "end": (12, 30)},
+    "Morning":   {"days": [0, 1, 2, 3, 4], "start": (10, 0), "end": (12, 30), "before": 60, "after": 30},
     "Afternoon": {"days": [0, 1, 2, 3, 4], "start": (14, 0), "end": (16, 30)},
     "Night":     {"days": [0, 1, 2, 3], "minutes_after_sunset": 30, "hours": 2.5},
 }
-LOOKBACK_MIN = 15    # also use a report issued up to 15 min before takeoff
+LOOKBACK_MIN = 15    # also use a report issued up to 15 min before the weather window starts
 
 # The unit's weather minimums. These are starting values for the Minimums tab.
 MIN_CEILING_FT, MIN_VIS_SM = 500, 2     # cancel when below either one
@@ -241,11 +242,11 @@ def load_warnings(first):
     return out
 
 
-def hazards(row, warns, pireps, ua, ub):
+def hazards(row, warns, pireps, ua, ub, wa, wb_):
     """Conditions the minimums refer to that are not a simple number in a report."""
     w = list(row["sites"].values())
     wx = " ".join(x["wx"] for x in w); gust = max([x["gust"] for x in w if x["gust"] is not None], default=0)
-    sev = sorted({f"{n} ({s})" for a, b, n, s in warns if a < ub and b > ua}, reverse=True)
+    sev = sorted({f"{n} ({s})" for a, b, n, s in warns if a < wb_ and b > wa}, reverse=True)
     if any(c.lstrip("+-") == "FC" for c in wx.split()):
         sev.append("Funnel cloud or tornado reported")
     if gust >= SEVERE_GUST_KT:
@@ -547,6 +548,16 @@ def sunset(d):
     return (base + timedelta(minutes=mins)).astimezone(TZ)
 
 
+def pad(name):
+    return SCHEDULE[name].get("before", 0), SCHEDULE[name].get("after", 0)
+
+
+def window_text():
+    """Plain description of the weather window for each flight."""
+    extra = [f"{n} flights also include the {pad(n)[0]} minutes before takeoff and {pad(n)[1]} minutes after landing." for n in FL if any(pad(n))]
+    return f"Reports from takeoff through landing, plus any issued up to {LOOKBACK_MIN} minutes before that window." + (" " + " ".join(extra) if extra else "")
+
+
 def flights(start, end):
     d = start
     while d <= end:
@@ -578,11 +589,13 @@ def build_rows(start, end):
     rows = []
     for d, name, a, b in flights(start, end):
         ua, ub = (x.astimezone(UTC).replace(tzinfo=None) for x in (a, b))
-        w = {s: window(data[s], ua, ub) for s in SITES}
+        before, after = pad(name)
+        wa, wb_ = ua - timedelta(minutes=before), ub + timedelta(minutes=after)
+        w = {s: window(data[s], wa, wb_) for s in SITES}
         rows.append({"date": d, "flight": name, "a": a, "b": b, "sites": w,
                      "snd": nearest_sounding(sdg, ua), "pat": pattern(maps, ua + (ub - ua) / 2), "mid": ua + (ub - ua) / 2})
         rows[-1]["tk"] = at_takeoff(data["ABQ"], ua)
-        rows[-1]["hz"] = hazards(rows[-1], warns, pireps, ua, ub)
+        rows[-1]["hz"] = hazards(rows[-1], warns, pireps, ua, ub, wa, wb_)
     return rows
 
 
@@ -1128,7 +1141,7 @@ def write_weather_workbook(rows, path, start, end):
         ("Severe weather", "NWS severe thunderstorm and tornado warnings whose area covered an airport during the flight, funnel cloud or tornado reports, and gusts of 50 kt or more."),
         ("Turbulence, icing reports", f"Pilot reports within about 45 nm and 1 hour of the flight, at or below {PIREP_MAX_FT:,} ft or with no altitude given, with aircraft type. The same air feels rougher in a Category I aircraft than in a heavier one. The archive is incomplete."),
         ("Flights", "Morning 1000-1230 and afternoon 1400-1630, Monday to Friday. Night Monday to Thursday, taking off at the first :00 or :30 that is at least 30 minutes after sunset; a 2.5 hour length is assumed. Local time. These are scheduled windows, so Fridays and holidays may include flights that were never planned."),
-        ("Reports used", f"The worst value in hourly and special reports from {LOOKBACK_MIN} minutes before takeoff through landing. The dark blue columns use the worst of the three airports; the grey columns show each airport."),
+        ("Reports used", window_text() + " The worst value counts. The dark blue columns use the worst of the three airports; the grey columns show each airport."),
         ("Flight category", "VFR, MVFR (ceiling 1,000-3,000 ft or visibility 3-5 miles), IFR (below 1,000 ft or 3 miles), LIFR (below 500 ft or 1 mile)."),
         ("Weather pattern", f"From NOAA's surface analysis nearest the middle of the flight, issued every 3 hours. The first match wins: cold front that crossed ABQ in the last 12 hours (Behind cold front); cold front within {COLD_NM} nm or other front within {FRONT_NM} nm; low within {LOW_NM} nm; surface trough within {TROUGH_NM} nm; then whichever of the nearest high or low is closer, within {HIGH_NM} nm. It is an automatic label, so check the linked chart for days that matter."),
         ("Upper-level flow", "Wind near 18,000 ft (500 mb) from the ABQ balloon. Southwest flow often means an upper trough to the west; northwest flow often means it has passed or a ridge is to the west."),
@@ -1185,7 +1198,7 @@ def write_dashboard(rows, path, note="", findings="", hosted=False):
             "built": f"{nice(now)} at {now:%H:%M} Mountain time", "stamp": now.isoformat(timespec="seconds"),
             "findings": findings, "hosted": hosted, "sites": list(SITES), "xlsx": OUTPUT,
             "from": min(q["date"] for q in rows).replace(day=1).isoformat(), "today": now.date().isoformat(),
-            "limits": [MIN_CEILING_FT, MIN_VIS_SM], "top": PIREP_MAX_FT, "fri": [int(4 in SCHEDULE[f]["days"]) for f in FL],
+            "limits": [MIN_CEILING_FT, MIN_VIS_SM], "top": PIREP_MAX_FT, "pad": [pad(f) for f in FL], "window": window_text(), "fri": [int(4 in SCHEDULE[f]["days"]) for f in FL],
             "start": nice(min(q["date"] for q in rows)), "end": nice(max(q["date"] for q in rows)),
             "mins": f"a ceiling below {MIN_CEILING_FT:,} ft, visibility below {MIN_VIS_SM} miles, icing to the ground, severe weather, or severe turbulence reported"}
     Path(path).write_text(PAGE.replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("</", "<\\/")), encoding="utf-8")
@@ -1220,18 +1233,55 @@ def write_reports(folder, start, end):
         (folder / f"{key}.json").write_text(json.dumps(rows, separators=(",", ":")))
 
 
-def write_site(rows, start, end):
-    """Files for a public web page. Cancellation outcomes are always left out."""
+def write_site(rows, start, end, password=None):
+    """Files for the live web page. Cancellation outcomes are always left out.
+    With a password, everything is encrypted and only a sign-in page is readable."""
     kept = [q["out"] for q in rows]
     for q in rows:
         q["out"] = ""
-    SITE.mkdir(exist_ok=True)
+    if SITE.exists():
+        shutil.rmtree(SITE)
+    SITE.mkdir()
     write_reports(SITE / "reports", start, end)
     write_weather_workbook(rows, SITE / OUTPUT, start, end)
     write_findings(rows, SITE / FINDINGS, start, end)
     write_dashboard(rows, SITE / "index.html", findings=(SITE / FINDINGS).read_text(encoding="utf-8"), hosted=True)
     for q, o in zip(rows, kept):
         q["out"] = o
+    if password is not None:
+        lock_site(password)
+
+
+def lock_site(password):
+    """AES-256-GCM, with the key made from the password by 600,000 rounds of PBKDF2."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    salt, rounds = os.urandom(16), 600_000
+    box = AESGCM(hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds, 32))
+    for f in [p for p in SITE.rglob("*") if p.is_file() and p.name != "build.txt"]:
+        name = f.relative_to(SITE).as_posix()
+        nonce = os.urandom(12)
+        (SITE / (name + ".bin")).write_bytes(nonce + box.encrypt(nonce, gzip.compress(f.read_bytes(), mtime=0), name.encode()))
+        f.unlink()
+    (SITE / "index.html").write_text(SIGNIN.replace("__SALT__", salt.hex()).replace("__ROUNDS__", str(rounds)), encoding="utf-8")
+
+
+SIGNIN = r'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
+<title>Sign in</title><style>:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:light-dark(#e7e4df,#171513);color:light-dark(#161412,#f3efe9);font:16px/1.5 "Helvetica Neue",Arial,sans-serif}form{background:light-dark(#fff,#22201d);padding:28px;border-radius:8px;width:min(100%,380px)}h1{font-size:26px;margin:0 0 14px}input,button{width:100%;min-height:46px;font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #8a837b;margin-top:6px}button{background:#b52f18;border-color:#b52f18;color:#fff;font-weight:700;margin-top:14px;cursor:pointer}:focus-visible{outline:3px solid #c8371e;outline-offset:2px}#msg{min-height:1.5em;margin:12px 0 0}</style></head>
+<body><form id="f"><h1>This page is locked</h1><input type="text" autocomplete="username" value="viewer" hidden><label for="pw">Password</label><input type="password" id="pw" autocomplete="current-password" required autofocus><button id="go">Open</button><p id="msg" role="status"></p></form>
+<script>{
+const salt=Uint8Array.from("__SALT__".match(/../g),h=>parseInt(h,16)),msg=document.getElementById("msg"),go=document.getElementById("go"),pw=document.getElementById("pw");
+const open=async(key,name)=>{const r=await fetch(name+".bin",{cache:"no-cache"});if(!r.ok)throw new Error("load");const b=new Uint8Array(await r.arrayBuffer());
+ const p=await crypto.subtle.decrypt({name:"AES-GCM",iv:b.slice(0,12),additionalData:new TextEncoder().encode(name)},key,b.slice(12));
+ return new Response(new Blob([p]).stream().pipeThrough(new DecompressionStream("gzip")))};
+document.getElementById("f").onsubmit=async e=>{e.preventDefault();go.disabled=true;msg.textContent="Opening...";
+ try{
+  const base=await crypto.subtle.importKey("raw",new TextEncoder().encode(pw.value),"PBKDF2",false,["deriveKey"]);
+  const key=await crypto.subtle.deriveKey({name:"PBKDF2",hash:"SHA-256",salt,iterations:__ROUNDS__},base,{name:"AES-GCM",length:256},false,["decrypt"]);
+  const page=await(await open(key,"index.html")).text();
+  window.lockedGet=n=>open(key,n);document.open();document.write(page);document.close();
+ }catch(x){msg.textContent=x.name=="OperationError"?"That password did not work.":"The page could not load. Refresh and try again.";go.disabled=false;pw.select()}};
+}</script></body></html>'''
 
 
 PAGE = r'''<!DOCTYPE html>
@@ -1289,7 +1339,7 @@ textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid va
 <section><h2>By weather pattern</h2><p class="dim">Share of flights under each pattern</p><div id="pats"></div></section></div>
 <section><h2>Bad-weather streaks</h2><p id="stext"></p><div class="two flat"><div><h3>What tends to follow</h3><div id="snext"></div></div><div><h3>How long streaks last</h3><div id="sruns"></div></div></div><p class="dim" id="slong"></p></section>
 <section><h2>Every month, year by year</h2><p class="dim">Darker means more flights affected. Hover or tap a cell for the count.</p><div class="scroll"><table class="heat" id="heat"></table></div></section>
-<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. Below minimums means <span id="mins"></span>. The turbulence estimate comes from wind alone, using National Weather Service training rules of thumb: severe is possible above 50 kt near 10,000 ft or with surface gusts above 45 kt. It is not an observation. Pilot reports from above 10,000 ft are ignored; mountain-top wind near that height still counts because it stirs up the air below. Airport reports may not match conditions at remote landing sites. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
+<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. <span id="win"></span> Below minimums means <span id="mins"></span>. The turbulence estimate comes from wind alone, using National Weather Service training rules of thumb: severe is possible above 50 kt near 10,000 ft or with surface gusts above 45 kt. It is not an observation. Pilot reports from above 10,000 ft are ignored; mountain-top wind near that height still counts because it stirs up the air below. Airport reports may not match conditions at remote landing sites. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
 </main><div id="tip"></div>
 <script>{
 const D=__DATA__;
@@ -1303,7 +1353,7 @@ function judge(){const w=+$("swhere").value,wl=LIM("swind"),gl=LIM("sgust"),ts=O
  R.forEach((r,i)=>{const b=r[28],k=r[29],y=[];if(b&1<<w)y.push("Ceiling/visibility");if(b&8)y.push("Icing");if(b&16)y.push("Severe weather");if(b&32||es&&b&128)y.push("Turbulence");if(ts&&b&64)y.push("Thunderstorm");if(du&&b&256)y.push("Blowing dust");
   if(k&&(wl!=null&&k[2]>wl||gl!=null&&Math.max(k[3]??0,k[2]??0)>gl))y.push("ABQ takeoff wind");r[13]=y.join(", ");r[3]=y.length?1:N0[i]?-1:0});
  const x=[ts&&"thunderstorms",es&&"estimated severe turbulence",du&&"blowing dust",wl!=null&&`ABQ takeoff wind above ${wl} kt`,gl!=null&&`ABQ takeoff gust above ${gl} kt`].filter(Boolean);
- D.mins=`a ceiling below ${D.limits[0]} ft or visibility below ${D.limits[1]} miles (${["any of the three airports","ABQ, whole flight","ABQ at takeoff"][w]}), icing to the ground, severe weather, or severe turbulence reported`+(x.length?", plus "+x.join(", "):"");$("mins").textContent=D.mins}
+ D.mins=`a ceiling below ${D.limits[0]} ft or visibility below ${D.limits[1]} miles (${["any of the three airports","ABQ, whole flight","ABQ at takeoff"][w]}), icing to the ground, severe weather, or severe turbulence reported`+(x.length?", plus "+x.join(", "):"");$("mins").textContent=D.mins;$("win").textContent=D.window}
 const T=[["Below minimums","below minimums",r=>r[3]],["Gusts above 35 kt","with gusts above 35 kt",r=>r[7]>35?1:0],["Ceiling below 1,000 ft or visibility below 3 miles","with low ceilings or visibility",r=>/IFR/.test(r[8])&&r[8]!="MVFR"?1:0],["Thunderstorm reported","with a thunderstorm reported",r=>r[16]],["Blowing dust, reported or likely","with blowing dust",r=>r[31]?1:0],["Severe turbulence possible (estimate)","windy enough for severe turbulence",r=>/^Sev/.test(r[30])?1:0]];
 $("measure").innerHTML=T.map((t,i)=>`<option value="${i}">${t[0]}</option>`).join("");
 for(const id of["flight","dflt"])$(id).innerHTML+=D.flights.map((f,i)=>`<option value="${i}">${esc(f)}</option>`).join("");$("when").textContent=`${R.length.toLocaleString()} scheduled flights, ${D.start} to ${D.end}. Updated ${D.built}.`;
@@ -1333,10 +1383,11 @@ const ce=v=>v==null?"":v>=99999?"none":v.toLocaleString()+" ft",kt=v=>v==null?""
 const tk=k=>!k?"No report":[k[2]==null?"":k[2]==0?"calm":(k[1]==null?"variable ":String(k[1]).padStart(3,"0")+"\u00b0 ")+k[2]+" kt"+(k[3]?" gusting "+k[3]:""),k[4]==null?"":k[4]+" SM",k[5]==null?"":k[5]>=99999?"no ceiling":"ceiling "+ce(k[5])].filter(Boolean).join(", ")+` (${k[0]})`;
 const chart=r=>`https://www.wpc.ncep.noaa.gov/archives/web_pages/sfc/sfc_archive_maps.php?arcdate=${r[17].slice(4,6)}/${r[17].slice(6,8)}/${r[17].slice(0,4)}&selmap=${r[17]}&maptype=namussfc`;
 let list=null,from=lastDay,to=lastDay,turn=0;const cache={};
-const month=k=>cache[k]??=fetch("reports/"+k+".json").then(r=>{if(!r.ok)throw 0;return r.json()}).catch(()=>{delete cache[k];return null});
+const month=k=>cache[k]??=(window.lockedGet?window.lockedGet("reports/"+k+".json"):fetch("reports/"+k+".json")).then(r=>{if(!r.ok)throw 0;return r.json()}).catch(()=>{delete cache[k];return null});
 const span=()=>{if(list)return list;const o=[];for(let d=from;d<=to;d=shift(d,1))o.push(d);return o};
 const picked=()=>{const f=+$("dflt").value;return span().flatMap(d=>by.get(d)||[]).filter(r=>f<0||r[1]==f)};
 const HR=["Time","Airport","Wind from","Wind","Gust","Visibility","Ceiling","Sky","Weather","Temp","Dewpoint","Altimeter"];
+const mins=t=>+t.slice(0,2)*60+ +t.slice(3),clock=m=>String(Math.floor(m/60)).padStart(2,"0")+":"+String(m%60).padStart(2,"0");
 const wd=x=>x[3]==null?"":String(x[3]).padStart(3,"0")+"\u00b0";
 async function show(){
  const me=++turn,ds=span(),L=picked(),one=ds.length==1;$("from").value=list?"":from;$("to").value=list?"":to;$("msg").textContent="";
@@ -1347,14 +1398,14 @@ async function show(){
   $("day").innerHTML=L.length?`<div class="scroll"><table class="grid"><thead><tr><th>Date</th><th>Flight</th><th>Below minimums</th><th>Ceiling</th><th>Visibility</th><th>Wind</th><th>Gust</th><th>Weather</th><th>Pattern</th><th>Freezing level</th></tr></thead><tbody>${L.slice(0,300).map(r=>`<tr class="${r[3]==1?"on":""}"><td><button data-d="${r[0]}">${dow(r[0])} ${r[0]}</button></td><td>${esc(D.flights[r[1]])} ${r[2]}</td><td>${yn(r[3])}${r[13]?": "+esc(r[13]):""}</td><td>${ce(r[4])}</td><td>${r[5]==null?"":r[5]+" SM"}</td><td>${kt(r[6])}</td><td>${kt(r[7])}</td><td>${esc(r[11])}</td><td>${esc(r[10])}</td><td>${ft(r[12])}</td></tr>`).join("")}</tbody></table></div>${L.length>300?`<p class="dim">Showing the first 300. The Excel download has all ${L.length.toLocaleString()}.</p>`:""}<p class="dim">Click a date to see everything for that day.</p>`:"<p>No scheduled flights on these dates.</p>";
   return;
  }
- const cards=L.map(r=>{const q=[["Category",r[8]],["Pattern",r[10]],["Upper-level flow",r[22]],["ABQ at takeoff",tk(r[29])],["Ceiling",r[4]==null?"No data":ce(r[4])],["Visibility",r[5]==null?"No data":r[5]+" SM"],["Wind",kt(r[6])],["Gust",kt(r[7])],["Weather codes",r[11]],["Thunderstorm",r[16]?"Yes":"No"],["Freezing level",ft(r[12])],["Icing layer",r[19]==null?"None found":r[19]>D.top?"Only above "+ft(D.top):ft(r[19])+" to "+ft(r[20])],["Icing to the ground (est.)",r[25]?"Yes":"No"],["Icing pilot report",r[26]||"None"],["Turbulence pilot report",r[14]||"None"],["Turbulence estimate",r[30]||"Below moderate"],["Blowing dust",r[31]||"None"],["Severe weather",r[15]||"None"],["Wind near 10,000 ft",kt(r[21])],["Density altitude at ABQ",ft(r[23])],["High temp at ABQ",r[24]==null?"":r[24]+"\u00b0F"]].filter(x=>x[1]);
+ const cards=L.map(r=>{const q=[["Weather checked",D.pad[r[1]].some(Boolean)?clock(mins(r[2])-D.pad[r[1]][0])+" to "+clock(mins(r[18])+D.pad[r[1]][1]):""],["Category",r[8]],["Pattern",r[10]],["Upper-level flow",r[22]],["ABQ at takeoff",tk(r[29])],["Ceiling",r[4]==null?"No data":ce(r[4])],["Visibility",r[5]==null?"No data":r[5]+" SM"],["Wind",kt(r[6])],["Gust",kt(r[7])],["Weather codes",r[11]],["Thunderstorm",r[16]?"Yes":"No"],["Freezing level",ft(r[12])],["Icing layer",r[19]==null?"None found":r[19]>D.top?"Only above "+ft(D.top):ft(r[19])+" to "+ft(r[20])],["Icing to the ground (est.)",r[25]?"Yes":"No"],["Icing pilot report",r[26]||"None"],["Turbulence pilot report",r[14]||"None"],["Turbulence estimate",r[30]||"Below moderate"],["Blowing dust",r[31]||"None"],["Severe weather",r[15]||"None"],["Wind near 10,000 ft",kt(r[21])],["Density altitude at ABQ",ft(r[23])],["High temp at ABQ",r[24]==null?"":r[24]+"\u00b0F"]].filter(x=>x[1]);
   return`<div class="f"><h3>${esc(D.flights[r[1]])}, ${r[2]} to ${r[18]}</h3><span class="tag ${r[3]==1?"bad":""}">${r[3]==1?"Below minimums: "+esc(r[13]):r[3]==0?"Within minimums":"No data"}</span><dl>${q.map(x=>`<dt>${x[0]}</dt><dd>${esc(x[1])}</dd>`).join("")}</dl><div class="scroll"><table class="grid"><thead><tr><th>Airport</th><th>Ceiling</th><th>Vis</th><th>Wind</th><th>Gust</th></tr></thead><tbody>${r[27].map((a,i)=>`<tr><td>${esc(D.sites[i])}</td><td>${a[5]?ce(a[0]):"No data"}</td><td>${a[1]??""}</td><td>${a[2]??""}</td><td>${a[3]??""}</td></tr>`).join("")}</tbody></table></div><a target="_blank" rel="noopener" href="${chart(r)}">Surface analysis chart</a></div>`}).join("");
  const top=cards?`<div class="day">${cards}</div>`:"<p>No scheduled flights on this day.</p>";
  if(!D.hosted){$("day").innerHTML=top+'<p class="dim">The live web page also lists every airport report for the day.</p>';return}
  $("day").innerHTML=top+'<p class="dim">Loading airport reports...</p>';
  const m=await month(ds[0].slice(0,7));if(me!=turn)return;
  const H=(m||[]).filter(x=>x[0]==+ds[0].slice(8));
- $("day").innerHTML=top+(H.length?`<h3 class="sub">Every airport report that day</h3><p class="dim">Local time. Shaded rows fall during a scheduled flight.</p><div class="scroll"><table class="grid"><thead><tr>${HR.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${H.map(x=>`<tr class="${L.some(r=>x[1]>=r[2]&&x[1]<=r[18])?"on":""}"><td>${x[1]}</td><td>${esc(D.sites[x[2]])}</td><td>${wd(x)}</td><td>${kt(x[4])}</td><td>${kt(x[5])}</td><td>${x[6]==null?"":x[6]+" SM"}</td><td>${ce(x[7])}</td><td>${esc(x[8])}</td><td>${esc(x[9])}</td><td>${x[10]==null?"":x[10]+"\u00b0F"}</td><td>${x[11]==null?"":x[11]+"\u00b0F"}</td><td>${x[12]==null?"":x[12].toFixed(2)}</td></tr>`).join("")}</tbody></table></div>`:`<p class="dim">${m?"No airport reports on this day.":"The airport reports did not load. Refresh the page to try again."}</p>`);
+ $("day").innerHTML=top+(H.length?`<h3 class="sub">Every airport report that day</h3><p class="dim">Local time. Shaded rows fall in a flight's weather window.</p><div class="scroll"><table class="grid"><thead><tr>${HR.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${H.map(x=>`<tr class="${L.some(r=>mins(x[1])>=mins(r[2])-D.pad[r[1]][0]&&mins(x[1])<=mins(r[18])+D.pad[r[1]][1])?"on":""}"><td>${x[1]}</td><td>${esc(D.sites[x[2]])}</td><td>${wd(x)}</td><td>${kt(x[4])}</td><td>${kt(x[5])}</td><td>${x[6]==null?"":x[6]+" SM"}</td><td>${ce(x[7])}</td><td>${esc(x[8])}</td><td>${esc(x[9])}</td><td>${x[10]==null?"":x[10]+"\u00b0F"}</td><td>${x[11]==null?"":x[11]+"\u00b0F"}</td><td>${x[12]==null?"":x[12].toFixed(2)}</td></tr>`).join("")}</tbody></table></div>`:`<p class="dim">${m?"No airport reports on this day.":"The airport reports did not load. Refresh the page to try again."}</p>`);
 }
 // ---- Excel writer (no outside library): sheets = [{name,widths,rows}], first row is the header
 const X=v=>String(v).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
@@ -1399,7 +1450,7 @@ $("xl").onclick=async()=>{
    for(let i=0;i<ks.length;i+=6){say(`Loading airport reports, ${Math.min(i+6,ks.length)} of ${ks.length} months...`);const got=await Promise.all(ks.slice(i,i+6).map(month));got.forEach((m,n)=>{if(!m){miss++;return}for(const x of m){const d=ks[i+n]+"-"+String(x[0]).padStart(2,"0");if(want.has(d))hr.rows.push([{date:d},x[1],D.sites[x[2]],...x.slice(3)])}})}
    S.push(hr);if(miss)note=` ${miss} month${miss>1?"s":""} of airport reports did not load, so try again.`;
   }else note=D.hosted?" Airport reports are included for up to two years at a time.":" Airport reports are only included on the live web page.";
-  S.push({name:"Notes",widths:[26,110],rows:[["Item","Detail"],["Days",ds.length==1?ds[0]:list?ds.length+" listed dates":ds[0]+" to "+ds[ds.length-1]],["Built from data updated",D.built],["Below minimums",D.mins],["Values","Flight values are the worst report from "+D.sites.join(", ")+" from 15 minutes before takeoff through landing. Times are local."],["Turbulence and icing","Turbulence comes from pilot reports, so blanks do not mean smooth. Icing is an estimate."],["Sources","Iowa Environmental Mesonet and NOAA Weather Prediction Center"]]});
+  S.push({name:"Notes",widths:[26,110],rows:[["Item","Detail"],["Days",ds.length==1?ds[0]:list?ds.length+" listed dates":ds[0]+" to "+ds[ds.length-1]],["Built from data updated",D.built],["Below minimums",D.mins],["Values","Flight values are the worst report from "+D.sites.join(", ")+". "+D.window+" Times are local."],["Turbulence and icing","Turbulence comes from pilot reports, so blanks do not mean smooth. Icing is an estimate."],["Sources","Iowa Environmental Mesonet and NOAA Weather Prediction Center"]]});
   const blob=await book(S),a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="ABQ_flight_weather_"+(ds.length==1?ds[0]:list?"selected_dates":ds[0]+"_to_"+ds[ds.length-1])+".xlsx";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3e4);
   say(`Downloaded ${L.length.toLocaleString()} flight${L.length==1?"":"s"}${S.length>2?" and "+(S[1].rows.length-1).toLocaleString()+" airport reports":""}.${note}`);
  }catch(e){say("The spreadsheet could not be built. Try fewer days.")}
@@ -1422,8 +1473,9 @@ document.addEventListener("pointerdown",e=>e.target.closest?.("[data-t]")||(tip.
 const save=(name,text,type)=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),9e3)};
 $("df").hidden=!D.findings;$("df").onclick=()=>save("ABQ_flight_weather_findings.txt",D.findings,"text/plain");
 if(D.hosted&&location.protocol.startsWith("http")){
- $("dx").hidden=false;$("dx").onclick=()=>{const a=document.createElement("a");a.href=D.xlsx;a.download=D.xlsx;a.click()};
- setInterval(async()=>{try{const r=await fetch("build.txt?"+Date.now(),{cache:"no-store"});if(r.ok&&(await r.text()).trim()!==D.stamp)location.reload()}catch{}},3e5);
+ $("dx").hidden=false;$("dx").onclick=async()=>{const a=document.createElement("a");a.download=D.xlsx;if(!window.lockedGet){a.href=D.xlsx;a.click();return}
+  $("dx").disabled=true;try{const b=await(await window.lockedGet(D.xlsx)).arrayBuffer();a.href=URL.createObjectURL(new Blob([b],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3e4)}catch{alert("The workbook did not load. Refresh the page and try again.")}$("dx").disabled=false};
+ setInterval(async()=>{try{const r=await fetch("build.txt?"+Date.now(),{cache:"no-store"});if(r.ok&&(await r.text()).trim()!==D.stamp){if(window.lockedGet){$("note").textContent="Newer data is available. Refresh the page and sign in again to see it.";$("note").hidden=false}else location.reload()}}catch{}},3e5);
 }
 // ---- surge planner
 $("pf").innerHTML=D.flights.map((f,i)=>`<label><input type="checkbox" id="pf${i}" checked> ${esc(f)}</label>`).join("");
@@ -1486,6 +1538,11 @@ def main():
     p.add_argument("--push", action="store_true", help="with --backfill, save each year to GitHub as it finishes")
     p.add_argument("--refresh", action="store_true", help="download years that are already saved again")
     a = p.parse_args()
+    publish, password = os.environ.get("PUBLISH_SITE", "").strip().lower(), os.environ.get("SITE_PASSWORD", "")
+    if publish not in ("", "no", "yes", "locked"):
+        sys.exit("The PUBLISH_SITE variable must be yes, locked or no.")
+    if publish == "locked" and len(password) < 14:
+        sys.exit("PUBLISH_SITE is locked, but the SITE_PASSWORD secret is missing or shorter than 14 characters. Nothing was published.")
     global refresh
     refresh = a.refresh
     if a.end < a.start:
@@ -1501,8 +1558,10 @@ def main():
     write_weather_workbook(rows, a.output, a.start, a.end)
     write_findings(rows, FINDINGS, a.start, a.end)
     write_dashboard(rows, DASHBOARD, findings=Path(FINDINGS).read_text(encoding="utf-8"))
-    if os.environ.get("PUBLISH_SITE", "").lower() == "yes":
+    if publish == "yes":
         write_site(rows, a.start, a.end)
+    elif publish == "locked":
+        write_site(rows, a.start, a.end, password)
     if os.environ.get("GITHUB_ACTIONS"):      # the workflow's last step commits it
         subprocess.run(["git", "add", DASHBOARD])
     for q in problems:
