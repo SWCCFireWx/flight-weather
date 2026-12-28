@@ -42,7 +42,12 @@ MIN_CEILING_FT, MIN_VIS_SM = 500, 2     # cancel when below either one
 MIN_SITES = 1                           # airports that must be below them
 SEVERE_GUST_KT = 50                     # counted as severe weather
 PIREP_DEGREES = 0.75                    # pilot reports within about 45 nm of ABQ
-PIREP_MAX_FT = 18000
+PIREP_MAX_FT = 10000                    # ignore pilot reports above the height they fly (ft MSL)
+
+# Turbulence estimate, from National Weather Service training rules of thumb:
+# mountain-top wind 25-50 kt = moderate, above 50 = severe; surface wind above 30 = moderate, above 45 = severe.
+RIDGE_MOD_KT, RIDGE_SEV_KT, SFC_MOD_KT, SFC_SEV_KT = 25, 50, 30, 45
+DUST_CODES = ("BLDU", "BLSA", "DU", "DS", "SS", "PO", "SA")
 
 # Belen's identifier changed from E80 to BRG when the station was replaced.
 SITES = {"ABQ": [("ABQ", 1900, 9999)], "AEG": [("AEG", 1900, 9999)],
@@ -252,7 +257,8 @@ def hazards(row, warns, pireps, ua, ub):
     temp = row["sites"]["ABQ"]["temp"]
     ice = any(c in wx for c in ("FZRA", "FZDZ", "FZFG")) or (
         base is not None and base <= ABQ_ELEV_FT + 600 and ceil <= 2000 and temp is not None and temp <= 32)
-    return {"ts": "TS" in wx, "ice": ice, "sev": ", ".join(sev),
+    dusty = max(x["dust"] for x in w)
+    return {"est": turbulence_estimate(row), "dust": ("", "Likely", "Reported")[dusty], "ts": "TS" in wx, "ice": ice, "sev": ", ".join(sev),
             "tb": worst_pirep(pireps, "tb", ua, ub), "ic": worst_pirep(pireps, "ic", ua, ub)}
 
 
@@ -396,9 +402,43 @@ def load_metar(site, years):
                         pass
                 obs.append((t, ceiling(r), vis if vis is not None and vis >= 0 else None, wind, gust,
                             r["wxcodes"] if r["wxcodes"] not in ("M", "") else "",
-                            num(r["tmpf"]), num(r["alti"]), pk if pt else None, pt))
+                            num(r["tmpf"]), num(r["alti"]), pk if pt else None, pt, num(r["drct"]), num(r["dwpf"])))
     obs.sort(key=lambda o: o[0])
     return [o[0] for o in obs], obs
+
+
+def dust(o):
+    """2 = dust or sand reported. 1 = likely: haze or no code, under 7 SM, very dry air and 25+ kt."""
+    codes = [re.sub(r"^[+-]?(VC)?", "", c) for c in o[5].split()]
+    if any(c in DUST_CODES for c in codes):
+        return 2
+    windy = max(o[3] or 0, o[4] or 0) >= 25
+    dry = o[6] is not None and o[11] is not None and o[6] - o[11] >= 30
+    return int(windy and dry and o[2] is not None and o[2] < 7 and all(c == "HZ" for c in codes))
+
+
+def at_takeoff(site_data, a):
+    """The last report before takeoff (up to 75 min old), else the first within 15 min after."""
+    times, obs = site_data
+    i = bisect.bisect_right(times, a) - 1
+    if i < 0 or a - times[i] > timedelta(minutes=75):
+        i += 1
+        if i >= len(times) or times[i] - a > timedelta(minutes=15):
+            return None
+    o = obs[i]
+    local = o[0].replace(tzinfo=UTC).astimezone(TZ)
+    return {"time": f"{local:%H:%M}", "dir": o[10], "wind": o[3], "gust": o[4], "vis": o[2], "ceil": o[1]}
+
+
+def turbulence_estimate(row):
+    """Possible severe or likely moderate turbulence from wind alone. Not an observation."""
+    ridge = row["snd"][1]["w700"] if row["snd"] else None
+    top = lambda k: max([x[k] for x in row["sites"].values() if x[k] is not None], default=0)
+    if (ridge or 0) > RIDGE_SEV_KT or top("gust") > SFC_SEV_KT:
+        return "Severe possible"
+    if (ridge or 0) >= RIDGE_MOD_KT or top("wind") > SFC_MOD_KT:
+        return "Moderate likely"
+    return ""
 
 
 def window(site_data, a, b):
@@ -418,7 +458,7 @@ def window(site_data, a, b):
         if o[6] is not None and o[7] is not None and 28 < o[7] < 32:
             pa = ABQ_ELEV_FT + (29.92 - o[7]) * 1000
             da.append(pa + 118.8 * ((o[6] - 32) / 1.8 - (15 - 1.98 * pa / 1000)))
-    return {"ceil": min(col(1), default=None), "vis": min(col(2), default=None),
+    return {"dust": max((dust(o) for o in rows), default=0), "ceil": min(col(1), default=None), "vis": min(col(2), default=None),
             "wind": max(winds, default=None), "gust": max(gusts, default=None),
             "wx": " ".join(wx), "n": len(rows), "temp": max(col(6), default=None),
             "da": round(max(da), -1) if da else None}
@@ -541,6 +581,7 @@ def build_rows(start, end):
         w = {s: window(data[s], ua, ub) for s in SITES}
         rows.append({"date": d, "flight": name, "a": a, "b": b, "sites": w,
                      "snd": nearest_sounding(sdg, ua), "pat": pattern(maps, ua + (ub - ua) / 2), "mid": ua + (ub - ua) / 2})
+        rows[-1]["tk"] = at_takeoff(data["ABQ"], ua)
         rows[-1]["hz"] = hazards(rows[-1], warns, pireps, ua, ub)
     return rows
 
@@ -634,10 +675,12 @@ def hazard_patterns(rows):
              ("Ceiling below 1,000 ft or visibility below 3 SM", lambda w: w["cat"] in ("IFR", "LIFR")),
              ("Ceiling 3,000 ft or lower, or visibility 5 SM or less", lambda w: w["cat"] != "VFR"),
              ("Thunderstorm reported", lambda w: "TS" in w["wx"]),
-             ("Freezing rain, ice pellets or hail", lambda w: any(c in w["wx"] for c in FZ_CODES))]
+             ("Freezing rain, ice pellets or hail", lambda w: any(c in w["wx"] for c in FZ_CODES)),
+             ("Blowing dust, reported or likely", "dust"), ("Severe turbulence possible, estimated from wind", "est")]
     out = []
     for name, tw in tests:
-        t = (lambda q: q["bm"] == "Yes") if tw is None else (lambda q: tw(q["worst"]))
+        t = ((lambda q: q["bm"] == "Yes") if tw is None else (lambda q: bool(q["hz"]["dust"])) if tw == "dust"
+             else (lambda q: q["hz"]["est"].startswith("Severe")) if tw == "est" else (lambda q: tw(q["worst"])))
         def top(groupkey, n, least):
             g = {}
             for q in ok:
@@ -650,6 +693,39 @@ def hazard_patterns(rows):
         out.append((name, rate, top(lambda q: f"{MONTHS[q['date'].month - 1]} {q['flight'].lower()}", 3, 20),
                     top(lambda q: q["pat"] and q["pat"][0], 2, 50)))
     return out
+
+
+def streak_findings(rows):
+    """How often one bad day is followed by another."""
+    days = {}
+    for q in rows:
+        if q["bm"]:
+            days[q["date"]] = days.get(q["date"], False) or q["bm"] == "Yes"
+    nxt = [days[d + timedelta(days=1)] for d, b in days.items() if b and d + timedelta(days=1) in days]
+    if not nxt:
+        return []
+    runs, cur, best = {}, [], []
+    for d in sorted(days) + [None]:
+        if d and days[d]:
+            cur.append(d)
+        elif cur:
+            runs[min(len(cur), 4)] = runs.get(min(len(cur), 4), 0) + 1
+            best = max(best, cur, key=len); cur = []
+    return ["", "## Bad-weather streaks", "", f"A bad day has at least one flight below minimums. That is {sum(days.values()) / len(days):.1%} of flying days. "
+            f"After a bad day, the next day was also bad {sum(nxt) / len(nxt):.0%} of the time ({len(nxt)} cases).", "",
+            "Streaks of flying days in a row: " + ", ".join(f"{k}{'+' if k == 4 else ''} day{'s' if k > 1 else ''} = {runs[k]}" for k in sorted(runs))
+            + f". Longest: {len(best)}, from {best[0]} to {best[-1]}."]
+
+
+def turbulence_findings(rows):
+    """Compare the wind-based estimate with pilot reports."""
+    out = ["", "## Turbulence estimate compared with pilot reports", "", "| Estimate from wind | Flights | With a severe report | With a moderate or worse report |", "|---|---|---|---|"]
+    for lvl in ("Severe possible", "Moderate likely", ""):
+        k = [q["hz"]["tb"] for q in rows if q["hz"]["est"] == lvl]
+        if k:
+            sv = sum(t.startswith(("Severe", "Extreme")) for t in k); md = sv + sum(t.startswith("Moderate") for t in k)
+            out.append(f"| {lvl or 'Neither'} | {len(k):,} | {sv / len(k):.1%} | {md / len(k):.1%} |")
+    return out + ["", "If the estimate is useful, the shares should rise from the bottom row to the top. Most flights have no pilot report, so these shares are low even in rough air."]
 
 
 def write_findings(rows, path, start, end):
@@ -674,6 +750,7 @@ def write_findings(rows, path, start, end):
         k = [q["bm"] == "Yes" for q in rows if q["out"] == o and q["bm"]]
         if k:
             L_ += ["", f"Of {len(k):,} {txt}, {sum(k) / len(k):.0%} were below these minimums."]
+    L_ += streak_findings(rows) + turbulence_findings(rows)
     L_ += ["", "## How many flights each cutoff would affect", ""]
     for name, key, op, cuts, _, fmt in MEASURES:
         v = [q["worst"][key] for q in rows if q["worst"][key] is not None]
@@ -784,10 +861,13 @@ def write_weather_workbook(rows, path, start, end):
                  "Weather pattern", "Pattern detail", "Upper-level flow (500 mb)",
                  "Lowest ceiling (ft AGL)", "Lowest visibility (SM)", "Highest wind (kt)", "Highest gust (kt)", "Weather codes",
                  "Thunderstorm", "Icing to the ground (estimate)", "Severe weather", "Worst turbulence pilot report", "Worst icing pilot report",
+                 "Turbulence estimate (from wind)", "Blowing dust",
                  "Freezing level (ft MSL)", "Icing layer base (ft MSL)", "Icing layer top (ft MSL)", "Wind near 10,000 ft (kt)",
-                 "Density altitude at ABQ (ft)", "High temp at ABQ (F)"]
+                 "Density altitude at ABQ (ft)", "High temp at ABQ (F)",
+                 "ABQ takeoff report time", "ABQ takeoff wind from (deg)", "ABQ takeoff wind (kt)", "ABQ takeoff gust (kt)",
+                 "ABQ takeoff ceiling (ft)", "ABQ takeoff visibility (SM)"]
     SI, OUT, BM, WHY, CAT, PAT, CE = len(main_cols), 7, 8, 9, 10, 11, 14
-    WXC, HZ, FZL, ICE, DA = CE + 4, CE + 5, CE + 10, CE + 11, CE + 14
+    WXC, HZ, FZL, ICE, DA, TK = CE + 4, CE + 5, CE + 12, CE + 13, CE + 16, CE + 18
     cols = main_cols + [f"{s} {x}" for s in SITES for x in ("ceiling (ft)", "visibility (SM)", "wind (kt)", "gust (kt)", "weather", "reports used")]
     cols += ["Sounding used (UTC)", "Surface chart"]
     SND = SI + 6 * len(SITES)
@@ -796,7 +876,7 @@ def write_weather_workbook(rows, path, start, end):
     FS.set_row(0, 45); FS.freeze_panes(1, 5)
     FS.set_column(0, 0, 11); FS.set_column(1, 3, 7); FS.set_column(4, 4, 10); FS.set_column(5, 6, 8); FS.set_column(OUT, OUT, 15)
     FS.set_column(BM, BM, 11); FS.set_column(WHY, WHY, 28); FS.set_column(CAT, CAT, 11); FS.set_column(PAT, PAT, 18); FS.set_column(PAT + 1, PAT + 1, 32); FS.set_column(PAT + 2, PAT + 2, 13)
-    FS.set_column(CE, CE + 3, 11); FS.set_column(WXC, WXC, 16); FS.set_column(HZ, HZ + 1, 14); FS.set_column(HZ + 2, HZ + 4, 32); FS.set_column(FZL, SI - 1, 12); FS.set_column(SI, SND - 1, 10)
+    FS.set_column(CE, CE + 3, 11); FS.set_column(WXC, WXC, 16); FS.set_column(HZ, HZ + 1, 14); FS.set_column(HZ + 2, HZ + 4, 32); FS.set_column(HZ + 5, HZ + 6, 17); FS.set_column(FZL, SI - 1, 12); FS.set_column(SI, SND - 1, 10)
     FS.set_column(SND, SND, 16); FS.set_column(SND + 1, SND + 1, 12)
     for i, row in enumerate(rows):
         r, x, d = i + 1, i + 2, row["date"]
@@ -829,16 +909,23 @@ def write_weather_workbook(rows, path, start, end):
         worst["cat"] = category(worst["ceil"], worst["vis"])
         FS.write_formula(r, CAT, f'=IF(COUNT({c}:{v})=0,"",IF(OR({c}<500,{v}<1),"LIFR",IF(OR({c}<1000,{v}<3),"IFR",IF(OR({c}<=3000,{v}<=5),"MVFR","VFR"))))', ctr, worst["cat"])
         hz = row["hz"]
-        for j, v in enumerate(("Yes" if hz["ts"] else "", "Yes" if hz["ice"] else "", hz["sev"], hz["tb"], hz["ic"])):
+        for j, v in enumerate(("Yes" if hz["ts"] else "", "Yes" if hz["ice"] else "", hz["sev"], hz["tb"], hz["ic"], hz["est"], hz["dust"])):
             if v:
                 FS.write_string(r, HZ + j, v, ctr if j < 2 else lab)
+        tk = row["tk"] or {}
+        if tk:
+            FS.write_string(r, TK, tk["time"], ctr)
+            for j, key in enumerate(("dir", "wind", "gust", "ceil", "vis"), 1):
+                if tk[key] is not None:
+                    FS.write_number(r, TK + j, tk[key], fc if key == "ceil" else f2)
+        bad = lambda a, b: f"OR(AND(ISNUMBER({a}),{a}<min_ceiling),AND(ISNUMBER({b}),{b}<min_visibility))"
         low = "+".join(f"IF(OR(AND(ISNUMBER({a}),{a}<min_ceiling),AND(ISNUMBER({b}),{b}<min_visibility)),1,0)"
                        for a, b in ((f"{L(SI + 6 * k)}{x}", f"{L(SI + 6 * k + 1)}{x}") for k in range(len(sv))))
         tsc, icc, svc, tbc = (f"{L(HZ + k)}{x}" for k in range(4))
         why = minimum_reasons(row)
-        FS.write_formula(r, WHY, f'=MID(IF({low}>=min_airports,", Ceiling/visibility","")&IF(AND(min_icing="Yes",{icc}="Yes"),", Icing","")'
+        FS.write_formula(r, WHY, f'=MID(IF(IF(min_where="ABQ only",{bad(f"{L(SI)}{x}", f"{L(SI + 1)}{x}")},IF(min_where="ABQ at takeoff",{bad(f"{L(TK + 4)}{x}", f"{L(TK + 5)}{x}")},{low}>=min_airports)),", Ceiling/visibility","")&IF(AND(min_icing="Yes",{icc}="Yes"),", Icing","")'
                          f'&IF(AND(min_severe="Yes",{svc}<>""),", Severe weather","")'
-                         f'&IF(OR(AND(min_turbulence="Yes",OR(LEFT({tbc},3)="Sev",LEFT({tbc},3)="Ext")),AND(min_moderate="Yes",LEFT({tbc},3)="Mod")),", Turbulence","")'
+                         f'&IF(OR(AND(min_turbulence="Yes",OR(LEFT({tbc},3)="Sev",LEFT({tbc},3)="Ext")),AND(min_moderate="Yes",LEFT({tbc},3)="Mod"),AND(min_estimate="Yes",LEFT({L(HZ + 5)}{x},3)="Sev")),", Turbulence","")'
                          f'&IF(AND(min_thunderstorm="Yes",{tsc}="Yes"),", Thunderstorm",""),3,99)', lab, ", ".join(why))
         row["why"] = why; row["bm"] = "Yes" if why else "No" if worst["cat"] else ""
         FS.write_formula(r, BM, f'=IF({L(WHY)}{x}<>"","Yes",IF({L(CAT)}{x}="","","No"))', ctr, row["bm"])
@@ -876,21 +963,24 @@ def write_weather_workbook(rows, path, start, end):
         ("min_airports", "Airports that must be below either one", MIN_SITES, "1 = any of ABQ, Double Eagle or Belen. Use 3 to require all three."),
         ("min_icing", "Icing above trace that reaches the ground", "Yes", "Estimate: freezing rain, drizzle or fog reported, or a balloon icing layer near the ground with a ceiling at or below 2,000 ft and ABQ at or below 32 F. Intensity is not measured."),
         ("min_severe", "Severe weather", "Yes", f"NWS severe thunderstorm or tornado warning covering an airport, a funnel cloud or tornado report, or a gust of {SEVERE_GUST_KT} kt or more."),
-        ("min_turbulence", "Severe or extreme turbulence reported", "Yes", "Pilot reports only, within about 45 nm and 1 hour, at or below 18,000 ft. Few flights have one, so a blank does not mean smooth."),
+        ("min_turbulence", "Severe or extreme turbulence reported", "Yes", f"Pilot reports only, within about 45 nm and 1 hour, at or below {PIREP_MAX_FT:,} ft or with no altitude given. Few flights have one, so a blank does not mean smooth."),
         ("min_moderate", "Also count moderate turbulence reports", "No", "Moderate in a heavier aircraft can be severe for a Category I aircraft. Set to Yes for a stricter count."),
         ("min_thunderstorm", "Thunderstorm reported at an airport", "No", "Left out because it depends on the aircraft commander. Always shown in its own column."),
+        ("min_estimate", "Also count estimated severe turbulence", "No", f"Estimate from wind alone: above {RIDGE_SEV_KT} kt near 10,000 ft on the balloon, or a surface gust above {SFC_SEV_KT} kt."),
+        ("min_where", "Where ceiling and visibility are judged", "Any airport", "Any airport, ABQ only (whole flight), or ABQ at takeoff (last ABQ report before takeoff)."),
     ]):
         Q.write(4 + i, 0, label, lab); Q.write(4 + i, 1, v, edit); Q.write(4 + i, 2, how, lab)
         wb.define_name(nm, f"=Minimums!$B${5 + i}")
         if v in ("Yes", "No"):
             Q.data_validation(4 + i, 1, 4 + i, 1, {"validate": "list", "source": ["Yes", "No"]})
-    Q.write(14, 0, "What puts flights below minimums", bold)
-    Q.write_row(15, 0, ["Reason", "Flights"], head)
+    Q.data_validation(13, 1, 13, 1, {"validate": "list", "source": ["Any airport", "ABQ only", "ABQ at takeoff"]}); Q.set_column(1, 1, 16)
+    Q.write(16, 0, "What puts flights below minimums", bold)
+    Q.write_row(17, 0, ["Reason", "Flights"], head)
     for i, nm in enumerate(("Ceiling/visibility", "Icing", "Severe weather", "Turbulence", "Thunderstorm")):
-        Q.write(16 + i, 0, nm, lab); Q.write_formula(16 + i, 1, f'=COUNTIFS({R(WHY)},"*"&A{17 + i}&"*")', n0, sum(nm in z["why"] for z in rows))
-    Q.write(21, 0, "Any reason", bold); Q.write_formula(21, 1, f'=COUNTIFS({R(BM)},"Yes")', n0, sum(z["bm"] == "Yes" for z in rows))
-    Q.write(22, 0, "Share of flights with weather", bold)
-    Q.write_formula(22, 1, f'=IF(COUNTIFS({R(BM)},"?*")=0,"",B22/COUNTIFS({R(BM)},"?*"))', F(num_format="0.0%", align="center"), (lambda k: sum(k) / len(k) if k else "")([z["bm"] == "Yes" for z in rows if z["bm"]]))
+        Q.write(18 + i, 0, nm, lab); Q.write_formula(18 + i, 1, f'=COUNTIFS({R(WHY)},"*"&A{19 + i}&"*")', n0, sum(nm in z["why"] for z in rows))
+    Q.write(23, 0, "Any reason", bold); Q.write_formula(23, 1, f'=COUNTIFS({R(BM)},"Yes")', n0, sum(z["bm"] == "Yes" for z in rows))
+    Q.write(24, 0, "Share of flights with weather", bold)
+    Q.write_formula(24, 1, f'=IF(COUNTIFS({R(BM)},"?*")=0,"",B24/COUNTIFS({R(BM)},"?*"))', F(num_format="0.0%", align="center"), (lambda k: sum(k) / len(k) if k else "")([z["bm"] == "Yes" for z in rows if z["bm"]]))
 
     # ---- By month
     M.set_column(0, 0, 11); M.set_column(1, 11, 13)
@@ -1036,12 +1126,14 @@ def write_weather_workbook(rows, path, start, end):
         ("How to compare", "In the yellow Outcome column on the Flights tab, choose or paste Flew, Weather cancel or Other cancel. The By month tab then shows the actual weather cancel rate. To keep the entries in future builds and get suggested cutoffs, upload the filled-in copy to GitHub as outcomes.xlsx."),
         ("Below minimums", "Compares each flight with the Minimums tab. One bad report counts, so this can overstate real cancels. Turbulence and icing are harder to see in this data, so it can also miss some."),
         ("Severe weather", "NWS severe thunderstorm and tornado warnings whose area covered an airport during the flight, funnel cloud or tornado reports, and gusts of 50 kt or more."),
-        ("Turbulence, icing reports", "Pilot reports within about 45 nm and 1 hour of the flight, at or below 18,000 ft, with aircraft type. The same air feels rougher in a Category I aircraft than in a heavier one. The archive is incomplete."),
+        ("Turbulence, icing reports", f"Pilot reports within about 45 nm and 1 hour of the flight, at or below {PIREP_MAX_FT:,} ft or with no altitude given, with aircraft type. The same air feels rougher in a Category I aircraft than in a heavier one. The archive is incomplete."),
         ("Flights", "Morning 1000-1230 and afternoon 1400-1630, Monday to Friday. Night Monday to Thursday, taking off at the first :00 or :30 that is at least 30 minutes after sunset; a 2.5 hour length is assumed. Local time. These are scheduled windows, so Fridays and holidays may include flights that were never planned."),
         ("Reports used", f"The worst value in hourly and special reports from {LOOKBACK_MIN} minutes before takeoff through landing. The dark blue columns use the worst of the three airports; the grey columns show each airport."),
         ("Flight category", "VFR, MVFR (ceiling 1,000-3,000 ft or visibility 3-5 miles), IFR (below 1,000 ft or 3 miles), LIFR (below 500 ft or 1 mile)."),
         ("Weather pattern", f"From NOAA's surface analysis nearest the middle of the flight, issued every 3 hours. The first match wins: cold front that crossed ABQ in the last 12 hours (Behind cold front); cold front within {COLD_NM} nm or other front within {FRONT_NM} nm; low within {LOW_NM} nm; surface trough within {TROUGH_NM} nm; then whichever of the nearest high or low is closer, within {HIGH_NM} nm. It is an automatic label, so check the linked chart for days that matter."),
         ("Upper-level flow", "Wind near 18,000 ft (500 mb) from the ABQ balloon. Southwest flow often means an upper trough to the west; northwest flow often means it has passed or a ridge is to the west."),
+        ("Turbulence estimate", f"From wind alone, using National Weather Service training rules of thumb. Moderate likely: {RIDGE_MOD_KT} kt or more near 10,000 ft on the nearest balloon, or sustained surface wind above {SFC_MOD_KT} kt. Severe possible: above {RIDGE_SEV_KT} kt near 10,000 ft, or a surface gust above {SFC_SEV_KT} kt. It is not an observation and does not count against minimums unless turned on."),
+        ("Blowing dust", "Reported: a dust or sand code at an airport. Likely: visibility under 7 miles with 25 kt or more, very dry air, and no code other than haze. Automated sites often cannot report dust."),
         ("Airports", "ABQ (Sunport), AEG (Double Eagle II) and Belen. Belen reported as E80 through early November 2018 and as BRG from January 11, 2019, so it has no reports in between."),
         ("Ceiling", "'none' (stored as 99999) means no broken or overcast layer was reported. Automated stations do not see cloud above about 12,000 ft."),
         ("Freezing level, icing", "From the Albuquerque balloon, normally launched twice a day (00 and 12 UTC); the launch nearest takeoff is used. Freezing level is the lowest height at or below 0 C, so on cold mornings it is ground level. The icing layer is an estimate: 0 to -20 C with the dewpoint within 3 C. Blank means none found or no sounding."),
@@ -1058,6 +1150,14 @@ def write_weather_workbook(rows, path, start, end):
 
 
 # ------------------------------------------------------------------ WEB PAGE
+def web_bits(q, why):
+    """Flags the page combines when the viewer changes what counts as a weather cancel."""
+    low = lambda x: bool(x) and ((x["ceil"] is not None and x["ceil"] < MIN_CEILING_FT) or (x["vis"] is not None and x["vis"] < MIN_VIS_SM))
+    hz = q["hz"]
+    return sum(1 << k for k, t in enumerate(("Ceiling/visibility" in why, low(q["sites"]["ABQ"]), low(q["tk"]), "Icing" in why, "Severe weather" in why,
+                                             "Turbulence" in why, hz["ts"], hz["est"].startswith("Severe"), bool(hz["dust"]))) if t)
+
+
 def write_dashboard(rows, path, note="", findings="", hosted=False):
     """One self-contained web page. Download it and open it in any browser."""
     out = []
@@ -1071,19 +1171,53 @@ def write_dashboard(rows, path, note="", findings="", hosted=False):
         out.append([q["date"].isoformat(), FL.index(q["flight"]), f"{q['a']:%H:%M}", 1 if why else 0 if cat else -1, i(ce), vi, i(wi), i(gu),
                     cat, PATTERNS.index(q["pat"][0]) if q["pat"] else -1, q["pat"][1] if q["pat"] else "",
                     " ".join(dict.fromkeys(" ".join(x["wx"] for x in w).split())), i(q["snd"][1]["fz"]) if q["snd"] else None,
-                    ", ".join(why), hz["tb"], hz["sev"], int(hz["ts"]), f"{m:%Y%m%d}{m.hour // 3 * 3:02d}"])
+                    ", ".join(why), hz["tb"], hz["sev"], int(hz["ts"]), f"{m:%Y%m%d}{m.hour // 3 * 3:02d}",
+                    f"{q['b']:%H:%M}", *([i(q["snd"][1]["base"]), i(q["snd"][1]["top"]), i(q["snd"][1]["w700"]), q["snd"][1]["up"] or ""] if q["snd"] else [None, None, None, ""]),
+                    i(q["sites"]["ABQ"]["da"]), i(q["sites"]["ABQ"]["temp"]), int(hz["ice"]), hz["ic"],
+                    [[i(x["ceil"]), x["vis"], i(x["wind"]), i(x["gust"]), x["wx"], x["n"]] for x in w],
+                    web_bits(q, why), [q["tk"]["time"], i(q["tk"]["dir"]), i(q["tk"]["wind"]), i(q["tk"]["gust"]), q["tk"]["vis"], i(q["tk"]["ceil"])] if q["tk"] else None,
+                    hz["est"], hz["dust"]])
     if not out:
         return
     nice = lambda d: f"{d:%b} {d.day}, {d.year}"
     now = datetime.now(TZ)
     data = {"rows": out, "flights": FL, "patterns": PATTERNS, "note": note,
             "built": f"{nice(now)} at {now:%H:%M} Mountain time", "stamp": now.isoformat(timespec="seconds"),
-            "findings": findings, "hosted": hosted, "xlsx": OUTPUT,
+            "findings": findings, "hosted": hosted, "sites": list(SITES), "xlsx": OUTPUT,
+            "from": min(q["date"] for q in rows).replace(day=1).isoformat(), "today": now.date().isoformat(),
+            "limits": [MIN_CEILING_FT, MIN_VIS_SM], "top": PIREP_MAX_FT, "fri": [int(4 in SCHEDULE[f]["days"]) for f in FL],
             "start": nice(min(q["date"] for q in rows)), "end": nice(max(q["date"] for q in rows)),
             "mins": f"a ceiling below {MIN_CEILING_FT:,} ft, visibility below {MIN_VIS_SM} miles, icing to the ground, severe weather, or severe turbulence reported"}
     Path(path).write_text(PAGE.replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("</", "<\\/")), encoding="utf-8")
     if hosted:
         (Path(path).parent / "build.txt").write_text(data["stamp"])
+
+
+def write_reports(folder, start, end):
+    """Every airport report, one small file per local month, for the day view."""
+    folder.mkdir(parents=True, exist_ok=True)
+    months = {}
+    dash = lambda v: None if v in ("M", "", None) else v
+    for k, site in enumerate(SITES):
+        for stid, y0, y1 in SITES[site]:
+            for y in range(max(start.year, y0), min(end.year + 1, y1, datetime.now(UTC).year) + 1):
+                for r in csv.DictReader(io.StringIO(cached(stid, y, lambda: fetch_metar(stid, y)))):
+                    u = datetime.fromisoformat(r["valid"])
+                    if u.year != y:
+                        continue
+                    t = u.replace(tzinfo=UTC).astimezone(TZ)
+                    if not start <= t.date() <= end:
+                        continue
+                    sky = " ".join(r["skyc" + i] + (f"{num(r['skyl' + i]) / 100:03.0f}" if num(r["skyl" + i]) is not None else "")
+                                   for i in "1234" if dash(r["skyc" + i]))
+                    n = [num(r[c]) for c in ("drct", "sknt", "gust", "vsby")]
+                    c = ceiling(r)
+                    months.setdefault(f"{t:%Y-%m}", []).append(
+                        [t.day, f"{t:%H:%M}", k, *(None if v is None else int(v) for v in n[:3]), n[3], None if c is None else int(c), sky,
+                         dash(r["wxcodes"]) or "", *(None if num(r[c]) is None else round(num(r[c])) for c in ("tmpf", "dwpf")), num(r["alti"])])
+    for key, rows in months.items():
+        rows.sort(key=lambda r: r[:3])
+        (folder / f"{key}.json").write_text(json.dumps(rows, separators=(",", ":")))
 
 
 def write_site(rows, start, end):
@@ -1092,6 +1226,7 @@ def write_site(rows, start, end):
     for q in rows:
         q["out"] = ""
     SITE.mkdir(exist_ok=True)
+    write_reports(SITE / "reports", start, end)
     write_weather_workbook(rows, SITE / OUTPUT, start, end)
     write_findings(rows, SITE / FINDINGS, start, end)
     write_dashboard(rows, SITE / "index.html", findings=(SITE / FINDINGS).read_text(encoding="utf-8"), hosted=True)
@@ -1127,17 +1262,34 @@ section{background:var(--panel);border-radius:8px;padding:22px;margin-bottom:18p
 .f{border:1px solid var(--line);border-radius:8px;padding:16px}.f h3{margin:0 0 2px;font-size:18px}.f dl{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;margin:10px 0;font-size:15px}.f dt{color:var(--dim)}.f dd{margin:0;text-align:right;overflow-wrap:anywhere}
 .tag{display:inline-block;font-weight:700;padding:2px 9px;border-radius:4px;border:1px solid var(--line);font-size:14px}.tag.bad{background:#b52f18;border-color:#b52f18;color:#fff}a{color:inherit}
 #tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--bg);padding:6px 10px;border-radius:5px;font-size:14px;display:none;z-index:5;max-width:240px}
+.checks{display:flex;flex-wrap:wrap;gap:6px 22px;margin:4px 0 8px}.checks label{display:flex;align-items:center;gap:8px;min-height:44px;color:var(--ink);font-size:16px}.checks input{width:20px;min-height:20px;accent-color:#b52f18}input[type=number]{width:9.5em}.big{font-size:clamp(22px,3vw,30px);line-height:1.2;font-weight:700;margin:14px 0 6px;max-width:34ch}.flat h3{font-size:16px;margin:12px 0 6px}.cols.wk{grid-template-columns:repeat(52,minmax(0,1fr));gap:1px 2px;height:150px}.cols.wk span{border:0;font-size:12px;height:20px;white-space:nowrap;overflow:visible;width:0}.cols.wk i.sel{background:var(--ink)}
+.lead h2{font-size:clamp(25px,3.4vw,36px);line-height:1.1;max-width:26ch;margin:26px 0 8px}.bar{align-items:end}.go{background:#b52f18;border-color:#b52f18;color:#fff;font-weight:700}
+textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}summary{cursor:pointer;min-height:32px}
+.grid{border-spacing:0;font-size:14px;margin:10px 0 18px}.grid th,.grid td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}.grid th{color:var(--dim);font-size:13px}.grid tr.on td{background:color-mix(in oklab,#b52f18 13%,var(--panel))}.grid button{min-height:32px;padding:2px 8px;font-size:14px}.sub{font-size:17px;margin:20px 0 0}
 @media(max-width:820px){.two{grid-template-columns:minmax(0,1fr)}section{padding:16px}.cols{gap:2px 3px}.row{grid-template-columns:8em minmax(0,1fr) 5.5em}}
 </style></head><body>
-<header><p id="note" class="note" hidden></p><h1 id="head"></h1><p class="dim" id="sub"></p>
-<div class="bar"><label>Show<select id="measure"></select></label><label>Flights<select id="flight"><option value="-1">All flights</option></select></label></div>
-<div class="bar"><button id="dx" hidden>Download Excel workbook</button><button id="df">Download findings</button><button id="dc">Download flights (CSV)</button></div></header>
+<header><p id="note" class="note" hidden></p><h1>ABQ flight weather</h1><p class="dim" id="when"></p>
+<div class="bar"><button id="dx" hidden>Download full Excel workbook</button><button id="df">Download findings</button></div></header>
 <main>
+<section><h2>What counts as lost to weather</h2><p class="dim">These settings change everything on the page, including downloads made with "Download these days in Excel". Icing, severe weather and reported severe turbulence always count.</p>
+<div class="bar"><label>Judge ceiling and visibility at<select id="swhere"><option value="0">Any of the three airports</option><option value="1">ABQ, whole flight</option><option value="2">ABQ, at takeoff</option></select></label><label>ABQ wind at takeoff above (kt)<input type="number" id="swind" min="1" max="99" placeholder="Off"></label><label>ABQ gust at takeoff above (kt)<input type="number" id="sgust" min="1" max="120" placeholder="Off"></label></div>
+<div class="checks"><label><input type="checkbox" id="sts"> Thunderstorms</label><label><input type="checkbox" id="sest"> Estimated severe turbulence</label><label><input type="checkbox" id="sdust"> Blowing dust</label></div></section>
+<section><h2>Surge planner</h2><p class="dim">How many flights to schedule so enough get done, based on the same dates in past years.</p>
+<div class="bar"><label>Flights needed<input type="number" id="pn" min="1" max="5000" value="40"></label><label>Start date<input type="date" id="ps"></label><label>Weeks<input type="number" id="pw" min="1" max="26" value="4"></label><label>Days<select id="pd"><option value="4">Monday to Thursday</option><option value="5">Monday to Friday</option></select></label><label>Aircraft per flight time<input type="number" id="pa" min="1" max="20" value="1"></label></div>
+<div class="checks" id="pf"></div>
+<p class="big" id="pout" role="status"></p><p id="pmore"></p>
+<div class="two flat"><div><h3>Weather losses in this period, by year</h3><div id="pyears"></div></div><div><h3>Best and worst times to start</h3><p class="dim" id="prank"></p><div class="cols wk" id="pweeks"></div><p class="dim" id="pbest"></p></div></div></section>
+<section><h2>Look up days</h2><p class="dim">Pick one day to see everything about it, or a range to compare flights.</p>
+<div class="bar"><label>From<input type="date" id="from"></label><label>To<input type="date" id="to"></label><label>Flights<select id="dflt"><option value="-1">All flights</option></select></label><button id="prev">Previous day</button><button id="next">Next day</button></div>
+<details id="listbox"><summary>Use a list of dates instead</summary><label for="list">Paste dates, such as 12/14/2015 or 2015-12-14, one per line or separated by commas</label><textarea id="list" rows="4"></textarea><div class="bar"><button id="uselist">Show these dates</button><button id="clearlist">Clear list</button></div></details>
+<div class="bar"><button id="xl" class="go">Download these days in Excel</button><span id="msg" role="status" class="dim"></span></div>
+<p id="picked"></p><div id="day"></div></section>
+<div class="lead"><h2 id="head"></h2><p class="dim" id="sub"></p><div class="bar"><label>Show<select id="measure"></select></label><label>Flights<select id="flight"><option value="-1">All flights</option></select></label></div></div>
 <div class="two"><section><h2 id="t1">By month</h2><p class="dim">Share of flights, all years together</p><div class="cols" id="months"></div></section>
 <section><h2>By weather pattern</h2><p class="dim">Share of flights under each pattern</p><div id="pats"></div></section></div>
+<section><h2>Bad-weather streaks</h2><p id="stext"></p><div class="two flat"><div><h3>What tends to follow</h3><div id="snext"></div></div><div><h3>How long streaks last</h3><div id="sruns"></div></div></div><p class="dim" id="slong"></p></section>
 <section><h2>Every month, year by year</h2><p class="dim">Darker means more flights affected. Hover or tap a cell for the count.</p><div class="scroll"><table class="heat" id="heat"></table></div></section>
-<section><h2>Look up a day</h2><div class="bar"><label>Date<input type="date" id="date"></label><label>&nbsp;<button id="prev">Previous flying day</button></label><label>&nbsp;<button id="next">Next flying day</button></label></div><div class="day" id="day"></div></section>
-<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. Below minimums means <span id="mins"></span>. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
+<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. Below minimums means <span id="mins"></span>. The turbulence estimate comes from wind alone, using National Weather Service training rules of thumb: severe is possible above 50 kt near 10,000 ft or with surface gusts above 45 kt. It is not an observation. Pilot reports from above 10,000 ft are ignored; mountain-top wind near that height still counts because it stirs up the air below. Airport reports may not match conditions at remote landing sites. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
 </main><div id="tip"></div>
 <script>{
 const D=__DATA__;
@@ -1146,10 +1298,16 @@ const esc=s=>String(s??"").replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
 // row: date,flight,takeoff,below,ceil,vis,wind,gust,category,pattern,detail,codes,freezing,why,turbulence,severe,ts,chart
 const R=D.rows,by=new Map();for(const r of R){if(!by.has(r[0]))by.set(r[0],[]);by.get(r[0]).push(r)}
 const days=[...by.keys()].sort(),years=[...new Set(days.map(d=>+d.slice(0,4)))].sort((a,b)=>b-a);
-const T=[["Below minimums","below minimums",r=>r[3]],["Gusts above 35 kt","with gusts above 35 kt",r=>r[7]>35?1:0],["Ceiling below 1,000 ft or visibility below 3 miles","with low ceilings or visibility",r=>/IFR/.test(r[8])&&r[8]!="MVFR"?1:0],["Thunderstorm reported","with a thunderstorm reported",r=>r[16]]];
+const N0=R.map(r=>r[3]<0),ON=id=>$(id).checked,LIM=id=>$(id).value===""?null:+$(id).value;
+function judge(){const w=+$("swhere").value,wl=LIM("swind"),gl=LIM("sgust"),ts=ON("sts"),es=ON("sest"),du=ON("sdust");
+ R.forEach((r,i)=>{const b=r[28],k=r[29],y=[];if(b&1<<w)y.push("Ceiling/visibility");if(b&8)y.push("Icing");if(b&16)y.push("Severe weather");if(b&32||es&&b&128)y.push("Turbulence");if(ts&&b&64)y.push("Thunderstorm");if(du&&b&256)y.push("Blowing dust");
+  if(k&&(wl!=null&&k[2]>wl||gl!=null&&Math.max(k[3]??0,k[2]??0)>gl))y.push("ABQ takeoff wind");r[13]=y.join(", ");r[3]=y.length?1:N0[i]?-1:0});
+ const x=[ts&&"thunderstorms",es&&"estimated severe turbulence",du&&"blowing dust",wl!=null&&`ABQ takeoff wind above ${wl} kt`,gl!=null&&`ABQ takeoff gust above ${gl} kt`].filter(Boolean);
+ D.mins=`a ceiling below ${D.limits[0]} ft or visibility below ${D.limits[1]} miles (${["any of the three airports","ABQ, whole flight","ABQ at takeoff"][w]}), icing to the ground, severe weather, or severe turbulence reported`+(x.length?", plus "+x.join(", "):"");$("mins").textContent=D.mins}
+const T=[["Below minimums","below minimums",r=>r[3]],["Gusts above 35 kt","with gusts above 35 kt",r=>r[7]>35?1:0],["Ceiling below 1,000 ft or visibility below 3 miles","with low ceilings or visibility",r=>/IFR/.test(r[8])&&r[8]!="MVFR"?1:0],["Thunderstorm reported","with a thunderstorm reported",r=>r[16]],["Blowing dust, reported or likely","with blowing dust",r=>r[31]?1:0],["Severe turbulence possible (estimate)","windy enough for severe turbulence",r=>/^Sev/.test(r[30])?1:0]];
 $("measure").innerHTML=T.map((t,i)=>`<option value="${i}">${t[0]}</option>`).join("");
-$("flight").innerHTML+=D.flights.map((f,i)=>`<option value="${i}">${esc(f)}</option>`).join("");
-$("mins").textContent=D.mins;if(D.note){$("note").textContent=D.note;$("note").hidden=false}
+for(const id of["flight","dflt"])$(id).innerHTML+=D.flights.map((f,i)=>`<option value="${i}">${esc(f)}</option>`).join("");$("when").textContent=`${R.length.toLocaleString()} scheduled flights, ${D.start} to ${D.end}. Updated ${D.built}.`;
+if(D.note){$("note").textContent=D.note;$("note").hidden=false}
 const pc=v=>v==null?"":v>0&&v<.0995?(v*100).toFixed(1)+"%":Math.round(v*100)+"%";
 const rate=a=>a[1]?a[0]/a[1]:null;
 function draw(){
@@ -1160,7 +1318,7 @@ function draw(){
  const best=Object.entries(slot).filter(([k,a])=>a[1]>=20&&(f<0||k.endsWith("|"+f))).sort((a,b)=>rate(b[1])-rate(a[1]))[0];
  if(best&&best[1][0]){const [m,g]=best[0].split("|");$("head").textContent=`${LONG[m]} ${D.flights[g].toLowerCase()} flights are most often ${t[1]}: ${pc(rate(best[1]))}`}else $("head").textContent="No flights "+t[1]+" in this data";
  const tot=mo.reduce((a,b)=>[a[0]+b[0],a[1]+b[1]],[0,0]);
- $("sub").textContent=`Updated ${D.built}. `+`${tot[0].toLocaleString()} of ${tot[1].toLocaleString()} flights (${pc(rate(tot))||"0%"}), ${D.start} to ${D.end}`;
+ $("sub").textContent=`${tot[0].toLocaleString()} of ${tot[1].toLocaleString()} flights (${pc(rate(tot))||"0%"}), ${D.start} to ${D.end}`;
  const mx=Math.max(.001,...mo.map(a=>rate(a)||0));
  $("months").innerHTML=mo.map((a,i)=>`<div data-t="${LONG[i]}: ${a[0]} of ${a[1]} flights"><b>${pc(rate(a))}</b><i style="height:${(rate(a)||0)/mx*205}px"></i><span>${M[i]}</span></div>`).join("");
  const px=Math.max(.001,...pa.map(a=>rate(a)||0));
@@ -1168,27 +1326,153 @@ function draw(){
  const hx=Math.max(.001,...Object.values(ym).filter(a=>a[1]>9).map(rate));
  $("heat").innerHTML="<thead><tr><th>Year</th>"+M.map(m=>`<th>${m}</th>`).join("")+"</tr></thead><tbody>"+years.map(y=>`<tr><th>${y}</th>`+M.map((m,i)=>{const a=ym[y+"|"+i];if(!a)return"<td></td>";const p=Math.min(1,rate(a)/hx);return`<td data-t="${LONG[i]} ${y}: ${a[0]} of ${a[1]} flights" style="background:color-mix(in oklab,#b52f18 ${Math.round(p*100)}%,var(--panel));${p>.72?"color:#fff":""}">${pc(rate(a))}</td>`}).join("")+"</tr>").join("")+"</tbody>";
 }
-let cur=days[days.length-1];
-function show(d){
- cur=d;$("date").value=d;const L=by.get(d);
- $("prev").disabled=d<=days[0];$("next").disabled=d>=days[days.length-1];
- $("day").innerHTML=L?L.map(r=>{const q=[["Ceiling",r[4]==null?"No data":r[4]>=99999?"None reported":r[4].toLocaleString()+" ft"],["Visibility",r[5]==null?"No data":r[5]+" SM"],["Wind",r[6]==null?"No data":r[6]+" kt"+(r[7]>r[6]?", gusts "+r[7]+" kt":"")],["Category",r[8]],["Pattern",r[10]],["Weather codes",r[11]],["Freezing level",r[12]==null?"":r[12].toLocaleString()+" ft MSL"],["Turbulence report",r[14]],["Severe weather",r[15]]].filter(x=>x[1]);
-  return`<div class="f"><h3>${esc(D.flights[r[1]])}, ${esc(r[2])}</h3><span class="tag ${r[3]==1?"bad":""}">${r[3]==1?"Below minimums: "+esc(r[13]):r[3]==0?"Within minimums":"No data"}</span><dl>${q.map(x=>`<dt>${x[0]}</dt><dd>${esc(x[1])}</dd>`).join("")}</dl><a target="_blank" rel="noopener" href="https://www.wpc.ncep.noaa.gov/archives/web_pages/sfc/sfc_archive_maps.php?arcdate=${r[17].slice(4,6)}/${r[17].slice(6,8)}/${r[17].slice(0,4)}&selmap=${r[17]}&maptype=namussfc">Surface analysis chart</a></div>`}).join(""):"<p>No scheduled flights in the data for this date. Pick a weekday, or use the buttons.</p>";
+// row extras: 18 land,19 icing base,20 icing top,21 10k wind,22 upper flow,23 density alt,24 temp,25 icing to ground,26 icing report,27 per airport
+const first=days[0],lastDay=days[days.length-1],W=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"],dow=d=>W[new Date(d+"T12:00:00Z").getUTCDay()];
+const shift=(d,n)=>{const t=new Date(d+"T12:00:00Z");t.setUTCDate(t.getUTCDate()+n);return t.toISOString().slice(0,10)};
+const ce=v=>v==null?"":v>=99999?"none":v.toLocaleString()+" ft",kt=v=>v==null?"":v+" kt",ft=v=>v==null?"":v.toLocaleString()+" ft",yn=v=>["No data","No","Yes"][v+1];
+const tk=k=>!k?"No report":[k[2]==null?"":k[2]==0?"calm":(k[1]==null?"variable ":String(k[1]).padStart(3,"0")+"\u00b0 ")+k[2]+" kt"+(k[3]?" gusting "+k[3]:""),k[4]==null?"":k[4]+" SM",k[5]==null?"":k[5]>=99999?"no ceiling":"ceiling "+ce(k[5])].filter(Boolean).join(", ")+` (${k[0]})`;
+const chart=r=>`https://www.wpc.ncep.noaa.gov/archives/web_pages/sfc/sfc_archive_maps.php?arcdate=${r[17].slice(4,6)}/${r[17].slice(6,8)}/${r[17].slice(0,4)}&selmap=${r[17]}&maptype=namussfc`;
+let list=null,from=lastDay,to=lastDay,turn=0;const cache={};
+const month=k=>cache[k]??=fetch("reports/"+k+".json").then(r=>{if(!r.ok)throw 0;return r.json()}).catch(()=>{delete cache[k];return null});
+const span=()=>{if(list)return list;const o=[];for(let d=from;d<=to;d=shift(d,1))o.push(d);return o};
+const picked=()=>{const f=+$("dflt").value;return span().flatMap(d=>by.get(d)||[]).filter(r=>f<0||r[1]==f)};
+const HR=["Time","Airport","Wind from","Wind","Gust","Visibility","Ceiling","Sky","Weather","Temp","Dewpoint","Altimeter"];
+const wd=x=>x[3]==null?"":String(x[3]).padStart(3,"0")+"\u00b0";
+async function show(){
+ const me=++turn,ds=span(),L=picked(),one=ds.length==1;$("from").value=list?"":from;$("to").value=list?"":to;$("msg").textContent="";
+ $("prev").disabled=!!list||from<=first;$("next").disabled=!!list||to>=lastDay;
+ const low=L.filter(r=>r[3]==1).length;
+ $("picked").innerHTML=`<b>${one?dow(ds[0])+", "+LONG[+ds[0].slice(5,7)-1]+" "+ +ds[0].slice(8)+", "+ds[0].slice(0,4):ds.length.toLocaleString()+" days"}</b>: ${L.length.toLocaleString()} scheduled flight${L.length==1?"":"s"}, ${low} below minimums`;
+ if(!one){
+  $("day").innerHTML=L.length?`<div class="scroll"><table class="grid"><thead><tr><th>Date</th><th>Flight</th><th>Below minimums</th><th>Ceiling</th><th>Visibility</th><th>Wind</th><th>Gust</th><th>Weather</th><th>Pattern</th><th>Freezing level</th></tr></thead><tbody>${L.slice(0,300).map(r=>`<tr class="${r[3]==1?"on":""}"><td><button data-d="${r[0]}">${dow(r[0])} ${r[0]}</button></td><td>${esc(D.flights[r[1]])} ${r[2]}</td><td>${yn(r[3])}${r[13]?": "+esc(r[13]):""}</td><td>${ce(r[4])}</td><td>${r[5]==null?"":r[5]+" SM"}</td><td>${kt(r[6])}</td><td>${kt(r[7])}</td><td>${esc(r[11])}</td><td>${esc(r[10])}</td><td>${ft(r[12])}</td></tr>`).join("")}</tbody></table></div>${L.length>300?`<p class="dim">Showing the first 300. The Excel download has all ${L.length.toLocaleString()}.</p>`:""}<p class="dim">Click a date to see everything for that day.</p>`:"<p>No scheduled flights on these dates.</p>";
+  return;
+ }
+ const cards=L.map(r=>{const q=[["Category",r[8]],["Pattern",r[10]],["Upper-level flow",r[22]],["ABQ at takeoff",tk(r[29])],["Ceiling",r[4]==null?"No data":ce(r[4])],["Visibility",r[5]==null?"No data":r[5]+" SM"],["Wind",kt(r[6])],["Gust",kt(r[7])],["Weather codes",r[11]],["Thunderstorm",r[16]?"Yes":"No"],["Freezing level",ft(r[12])],["Icing layer",r[19]==null?"None found":r[19]>D.top?"Only above "+ft(D.top):ft(r[19])+" to "+ft(r[20])],["Icing to the ground (est.)",r[25]?"Yes":"No"],["Icing pilot report",r[26]||"None"],["Turbulence pilot report",r[14]||"None"],["Turbulence estimate",r[30]||"Below moderate"],["Blowing dust",r[31]||"None"],["Severe weather",r[15]||"None"],["Wind near 10,000 ft",kt(r[21])],["Density altitude at ABQ",ft(r[23])],["High temp at ABQ",r[24]==null?"":r[24]+"\u00b0F"]].filter(x=>x[1]);
+  return`<div class="f"><h3>${esc(D.flights[r[1]])}, ${r[2]} to ${r[18]}</h3><span class="tag ${r[3]==1?"bad":""}">${r[3]==1?"Below minimums: "+esc(r[13]):r[3]==0?"Within minimums":"No data"}</span><dl>${q.map(x=>`<dt>${x[0]}</dt><dd>${esc(x[1])}</dd>`).join("")}</dl><div class="scroll"><table class="grid"><thead><tr><th>Airport</th><th>Ceiling</th><th>Vis</th><th>Wind</th><th>Gust</th></tr></thead><tbody>${r[27].map((a,i)=>`<tr><td>${esc(D.sites[i])}</td><td>${a[5]?ce(a[0]):"No data"}</td><td>${a[1]??""}</td><td>${a[2]??""}</td><td>${a[3]??""}</td></tr>`).join("")}</tbody></table></div><a target="_blank" rel="noopener" href="${chart(r)}">Surface analysis chart</a></div>`}).join("");
+ const top=cards?`<div class="day">${cards}</div>`:"<p>No scheduled flights on this day.</p>";
+ if(!D.hosted){$("day").innerHTML=top+'<p class="dim">The live web page also lists every airport report for the day.</p>';return}
+ $("day").innerHTML=top+'<p class="dim">Loading airport reports...</p>';
+ const m=await month(ds[0].slice(0,7));if(me!=turn)return;
+ const H=(m||[]).filter(x=>x[0]==+ds[0].slice(8));
+ $("day").innerHTML=top+(H.length?`<h3 class="sub">Every airport report that day</h3><p class="dim">Local time. Shaded rows fall during a scheduled flight.</p><div class="scroll"><table class="grid"><thead><tr>${HR.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${H.map(x=>`<tr class="${L.some(r=>x[1]>=r[2]&&x[1]<=r[18])?"on":""}"><td>${x[1]}</td><td>${esc(D.sites[x[2]])}</td><td>${wd(x)}</td><td>${kt(x[4])}</td><td>${kt(x[5])}</td><td>${x[6]==null?"":x[6]+" SM"}</td><td>${ce(x[7])}</td><td>${esc(x[8])}</td><td>${esc(x[9])}</td><td>${x[10]==null?"":x[10]+"\u00b0F"}</td><td>${x[11]==null?"":x[11]+"\u00b0F"}</td><td>${x[12]==null?"":x[12].toFixed(2)}</td></tr>`).join("")}</tbody></table></div>`:`<p class="dim">${m?"No airport reports on this day.":"The airport reports did not load. Refresh the page to try again."}</p>`);
 }
-$("measure").onchange=$("flight").onchange=draw;$("date").onchange=e=>e.target.value&&show(e.target.value);
-$("prev").onclick=()=>{const p=days.filter(d=>d<cur).pop();p&&show(p)};$("next").onclick=()=>{const n=days.find(d=>d>cur);n&&show(n)};
-$("date").min=days[0];$("date").max=days[days.length-1];
+// ---- Excel writer (no outside library): sheets = [{name,widths,rows}], first row is the header
+const X=v=>String(v).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+const colName=n=>{let s="";for(n++;n;n=Math.floor((n-1)/26))s=String.fromCharCode(65+(n-1)%26)+s;return s};
+const serial=d=>Math.round((Date.parse(d+"T00:00:00Z")-Date.UTC(1899,11,30))/864e5);
+const crcT=Uint32Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=n&1?0xEDB88320^(n>>>1):n>>>1;return n>>>0});
+const crc=b=>{let c=~0;for(let i=0;i<b.length;i++)c=crcT[(c^b[i])&255]^(c>>>8);return~c>>>0};
+async function zip(files){
+ const enc=new TextEncoder,parts=[],cen=[];let off=0,csz=0;
+ for(const[n,t]of files){const name=enc.encode(n),raw=enc.encode(t),c=crc(raw);let body=raw,mth=0;
+  if(window.CompressionStream)try{body=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate-raw"))).arrayBuffer());mth=8}catch{body=raw;mth=0}
+  const h=(sig,extra)=>{const b=new DataView(new ArrayBuffer(extra?46:30));let p=0;const w2=v=>{b.setUint16(p,v,true);p+=2},w4=v=>{b.setUint32(p,v,true);p+=4};w4(sig);if(extra)w2(20);w2(20);w2(0x800);w2(mth);w2(0);w2(33);w4(c);w4(body.length);w4(raw.length);w2(name.length);w2(0);if(extra){w2(0);w2(0);w2(0);w4(0);w4(off)}return new Uint8Array(b.buffer)};
+  const lh=h(0x04034b50),ch=h(0x02014b50,true);parts.push(lh,name,body);cen.push(ch,name);csz+=ch.length+name.length;off+=lh.length+name.length+body.length}
+ const e=new DataView(new ArrayBuffer(22));e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,csz,true);e.setUint32(16,off,true);
+ return new Blob([...parts,...cen,new Uint8Array(e.buffer)],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+}
+function sheet(s,sel){
+ const out=s.rows.map((r,i)=>`<row r="${i+1}">`+r.map((v,j)=>{const a=colName(j)+(i+1);if(v==null||v==="")return"";if(i==0)return`<c r="${a}" s="1" t="inlineStr"><is><t>${X(v)}</t></is></c>`;if(v.date)return`<c r="${a}" s="2"><v>${serial(v.date)}</v></c>`;return typeof v=="number"?`<c r="${a}"${s.none&&s.none.includes(j)?' s="3"':""}><v>${v}</v></c>`:`<c r="${a}" t="inlineStr"><is><t xml:space="preserve">${X(v)}</t></is></c>`}).join("")+"</row>").join("");
+ const end=colName(s.rows[0].length-1)+s.rows.length;
+ return`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"${sel?' tabSelected="1"':""}><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${s.rows[0].map((_,j)=>`<col min="${j+1}" max="${j+1}" width="${s.widths[j]||12}" customWidth="1"/>`).join("")}</cols><sheetData>${out}</sheetData>${s.rows.length>1?`<autoFilter ref="A1:${end}"/>`:""}</worksheet>`;
+}
+function book(S){
+ const R0='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',N="http://schemas.openxmlformats.org/",O=N+"officeDocument/2006/relationships",F='<font><sz val="10"/><name val="Arial"/></font>';
+ return zip([["[Content_Types].xml",R0+`<Types xmlns="${N}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${S.map((_,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>`],
+ ["_rels/.rels",R0+`<Relationships xmlns="${N}package/2006/relationships"><Relationship Id="rId1" Type="${O}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+ ["xl/workbook.xml",R0+`<workbook xmlns="${N}spreadsheetml/2006/main" xmlns:r="${O}"><sheets>${S.map((s,i)=>`<sheet name="${X(s.name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join("")}</sheets></workbook>`],
+ ["xl/_rels/workbook.xml.rels",R0+`<Relationships xmlns="${N}package/2006/relationships">${S.map((_,i)=>`<Relationship Id="rId${i+1}" Type="${O}/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join("")}<Relationship Id="rId99" Type="${O}/styles" Target="styles.xml"/></Relationships>`],
+ ["xl/styles.xml",R0+`<styleSheet xmlns="${N}spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="[&gt;=99999]&quot;none&quot;;#,##0"/></numFmts><fonts count="2">${F}<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Arial"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F3A5F"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment wrapText="1" vertical="center"/></xf><xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+ ...S.map((s,i)=>[`xl/worksheets/sheet${i+1}.xml`,sheet(s,i==0)])]);
+}
+const MAXDAYS=732;
+$("xl").onclick=async()=>{
+ const ds=span(),L=picked(),b=$("xl"),say=t=>$("msg").textContent=t;if(!ds.length)return;b.disabled=true;
+ try{
+  say("Building the spreadsheet...");
+  const fl={name:"Flights",widths:[11,6,11,9,9,11,24,11,18,30,14,10,10,9,9,16,12,12,12,12,12,12,14,28,28,28,12,12],none:[11],rows:[["Date","Day","Flight","Takeoff","Land","Below minimums","Which minimum","Flight category","Weather pattern","Pattern detail","Upper-level flow (500 mb)","Lowest ceiling (ft AGL)","Lowest visibility (SM)","Highest wind (kt)","Highest gust (kt)","Weather codes","Thunderstorm","Freezing level (ft MSL)","Icing layer base (ft MSL)","Icing layer top (ft MSL)","Wind near 10,000 ft (kt)","Icing to the ground (estimate)","Density altitude at ABQ (ft)","Worst turbulence pilot report","Worst icing pilot report","Severe weather","High temp at ABQ (F)",...D.sites.flatMap(n=>["ceiling (ft)","visibility (SM)","wind (kt)","gust (kt)","weather","reports used"].map(h=>n+" "+h)),"ABQ takeoff report time","ABQ takeoff wind from (deg)","ABQ takeoff wind (kt)","ABQ takeoff gust (kt)","ABQ takeoff visibility (SM)","ABQ takeoff ceiling (ft)","Turbulence estimate (from wind)","Blowing dust","Surface chart"]]};
+  D.sites.forEach((_,i)=>fl.none.push(27+6*i));fl.none.push(27+6*D.sites.length+5);
+  for(const r of L)fl.rows.push([{date:r[0]},dow(r[0]),D.flights[r[1]],r[2],r[18],yn(r[3]),r[13],r[8],D.patterns[r[9]]||"",r[10],r[22],r[4],r[5],r[6],r[7],r[11],r[16]?"Yes":"No",r[12],r[19],r[20],r[21],r[25]?"Yes":"No",r[23],r[14],r[26],r[15],r[24],...r[27].flat(),...(r[29]||["","","","","",""]),r[30]||"Below moderate",r[31]||"None",chart(r)]);
+  const S=[fl];let note="";
+  if(D.hosted&&ds.length<=MAXDAYS){
+   const want=new Set(ds),hr={name:"Airport reports",widths:[11,8,9,11,9,9,11,11,30,12,9,10,10],none:[7],rows:[["Date","Time (local)","Airport","Wind from (deg)","Wind (kt)","Gust (kt)","Visibility (SM)","Ceiling (ft AGL)","Sky (hundreds of ft)","Weather","Temp (F)","Dewpoint (F)","Altimeter (in)"]]},ks=[...new Set(ds.map(d=>d.slice(0,7)))].filter(k=>k>=first.slice(0,7)&&k<=lastDay.slice(0,7));let miss=0;
+   for(let i=0;i<ks.length;i+=6){say(`Loading airport reports, ${Math.min(i+6,ks.length)} of ${ks.length} months...`);const got=await Promise.all(ks.slice(i,i+6).map(month));got.forEach((m,n)=>{if(!m){miss++;return}for(const x of m){const d=ks[i+n]+"-"+String(x[0]).padStart(2,"0");if(want.has(d))hr.rows.push([{date:d},x[1],D.sites[x[2]],...x.slice(3)])}})}
+   S.push(hr);if(miss)note=` ${miss} month${miss>1?"s":""} of airport reports did not load, so try again.`;
+  }else note=D.hosted?" Airport reports are included for up to two years at a time.":" Airport reports are only included on the live web page.";
+  S.push({name:"Notes",widths:[26,110],rows:[["Item","Detail"],["Days",ds.length==1?ds[0]:list?ds.length+" listed dates":ds[0]+" to "+ds[ds.length-1]],["Built from data updated",D.built],["Below minimums",D.mins],["Values","Flight values are the worst report from "+D.sites.join(", ")+" from 15 minutes before takeoff through landing. Times are local."],["Turbulence and icing","Turbulence comes from pilot reports, so blanks do not mean smooth. Icing is an estimate."],["Sources","Iowa Environmental Mesonet and NOAA Weather Prediction Center"]]});
+  const blob=await book(S),a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="ABQ_flight_weather_"+(ds.length==1?ds[0]:list?"selected_dates":ds[0]+"_to_"+ds[ds.length-1])+".xlsx";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3e4);
+  say(`Downloaded ${L.length.toLocaleString()} flight${L.length==1?"":"s"}${S.length>2?" and "+(S[1].rows.length-1).toLocaleString()+" airport reports":""}.${note}`);
+ }catch(e){say("The spreadsheet could not be built. Try fewer days.")}
+ b.disabled=false;
+};
+const clamp=d=>d<first?first:d>lastDay?lastDay:d;
+$("measure").onchange=$("flight").onchange=draw;$("dflt").onchange=show;
+$("from").onchange=e=>{if(!e.target.value)return;const one=from==to||list;list=null;from=clamp(e.target.value);if(one||to<from)to=from;show()};
+$("to").onchange=e=>{if(!e.target.value)return;if(list){list=null;from=clamp(e.target.value)}to=clamp(e.target.value);if(from>to)from=to;show()};
+const go=d=>{list=null;from=to=clamp(d);show()};
+$("prev").onclick=()=>go(shift(from,-1));$("next").onclick=()=>go(shift(to,1));
+$("day").onclick=e=>{const d=e.target.dataset.d;if(d){go(d);$("picked").scrollIntoView({block:"center"})}};
+$("uselist").onclick=()=>{const ok=new Set,bad=[];for(const t of $("list").value.split(/[\n,;]+/).map(x=>x.trim()).filter(Boolean)){let m=t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/),y,a,b;if(m)[,y,a,b]=m;else if(m=t.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4}|\d{2})$/)){[,a,b,y]=m;if(y.length==2)y="20"+y}
+  const d=m&&`${y}-${a.padStart(2,"0")}-${b.padStart(2,"0")}`,v=d&&new Date(d+"T12:00:00Z");v&&!isNaN(v)&&v.toISOString().slice(0,10)==d&&d>=first&&d<=lastDay?ok.add(d):bad.push(t)}
+ if(ok.size){list=[...ok].sort();show()}$("msg").textContent=bad.length?`Skipped ${bad.length} that are not dates in the data: ${bad.slice(0,4).join(", ")}`:ok.size?"":"Paste at least one date."};
+$("clearlist").onclick=()=>{$("list").value="";if(list){list=null;show()}};
+for(const id of["from","to"]){$(id).min=first;$(id).max=lastDay}
 const tip=$("tip");document.addEventListener("pointermove",e=>{const x=e.target.closest?.("[data-t]");tip.style.display=x?"block":"none";if(x){tip.textContent=x.dataset.t;tip.style.left=Math.min(e.clientX+12,innerWidth-tip.offsetWidth-8)+"px";tip.style.top=Math.max(8,e.clientY-44)+"px"}});
 document.addEventListener("pointerdown",e=>e.target.closest?.("[data-t]")||(tip.style.display="none"));
 const save=(name,text,type)=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),9e3)};
-const cell=v=>{v=String(v??"");return/[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
 $("df").hidden=!D.findings;$("df").onclick=()=>save("ABQ_flight_weather_findings.txt",D.findings,"text/plain");
-$("dc").onclick=()=>save("ABQ_flight_weather_flights.csv","\ufeff"+[["Date","Flight","Takeoff","Below minimums","Which minimum","Lowest ceiling (ft)","Lowest visibility (SM)","Highest wind (kt)","Highest gust (kt)","Flight category","Weather pattern","Pattern detail","Weather codes","Freezing level (ft MSL)","Thunderstorm","Turbulence report","Severe weather"],...R.map(r=>[r[0],D.flights[r[1]],r[2],["No data","No","Yes"][r[3]+1],r[13],r[4]>=99999?"none":r[4],r[5],r[6],r[7],r[8],D.patterns[r[9]],r[10],r[11],r[12],r[16]?"Yes":"",r[14],r[15]])].map(x=>x.map(cell).join(",")).join("\r\n"),"text/csv");
 if(D.hosted&&location.protocol.startsWith("http")){
  $("dx").hidden=false;$("dx").onclick=()=>{const a=document.createElement("a");a.href=D.xlsx;a.download=D.xlsx;a.click()};
  setInterval(async()=>{try{const r=await fetch("build.txt?"+Date.now(),{cache:"no-store"});if(r.ok&&(await r.text()).trim()!==D.stamp)location.reload()}catch{}},3e5);
 }
-draw();show(cur);
+// ---- surge planner
+$("pf").innerHTML=D.flights.map((f,i)=>`<label><input type="checkbox" id="pf${i}" checked> ${esc(f)}</label>`).join("");
+{let d=D.today;while(dow(d)!="Mon")d=shift(d,1);$("ps").value=d}
+const bars=(a,mx)=>a.map(([n,v,t,k])=>`<div class="row" data-t="${esc(t)}"><span>${esc(n)}</span><i style="width:${v/mx*100}%"></i><span><b>${pc(v)||"0%"}</b> <small>${esc(k||"")}</small></span></div>`).join("");
+const nd=d=>{const w=new Date(d+"T12:00:00Z").getUTCDay();return w>0&&w<=+$("pd").value};
+function past(md,len){const F=D.flights.map((_,i)=>ON("pf"+i)),o=[];
+ for(let y=+D.from.slice(0,4);y<=+lastDay.slice(0,4);y++){let d=y+"-"+(md=="02-29"?"02-28":md);const e=shift(d,len-1);if(d<D.from||e>lastDay)continue;let a=0,b=0;
+  for(;d<=e;d=shift(d,1))if(nd(d))for(const r of by.get(d)||[])if(F[r[1]]&&r[3]>=0){b++;a+=r[3]}if(b)o.push([y,a/b,a,b])}
+ return o}
+const clip=(id,lo,hi,df)=>{const v=Math.round(+$(id).value);return v>=lo&&v<=hi?v:df};
+let wkCache={};
+function plan(){
+ const need=clip("pn",1,5000,0),wks=clip("pw",1,26,0),air=clip("pa",1,20,0),st=$("ps").value,nf=D.flights.filter((_,i)=>ON("pf"+i)).length;
+ for(const id of["pmore","pyears","pweeks","pbest","prank"])$(id).textContent="";
+ if(!need||!wks||!air||!st||!nf){$("pout").textContent=nf?"Fill in flights needed, a start date, 1 to 26 weeks, and 1 to 20 aircraft.":"Pick at least one flight time.";return}
+ const len=wks*7,Y=past(st.slice(5),len);if(!Y.length){$("pout").textContent="Not enough past data for these dates.";return}
+ const tot=Y.reduce((a,y)=>[a[0]+y[2],a[1]+y[3]],[0,0]),avg=tot[0]/tot[1],s=Y.map(y=>y[1]).sort((a,b)=>a-b),p80=s[Math.ceil(.8*s.length)-1],worst=s[s.length-1],want=p=>p>=1?Infinity:Math.ceil(need/(1-p)-1e-9);
+ let slots=0;for(let i=0;i<len;i++){const d=shift(st,i);if(nd(d))D.flights.forEach((f,k)=>{if(ON("pf"+k)&&!(D.fri[k]==0&&dow(d)=="Fri"))slots+=air})}
+ const g=want(p80),n=v=>isFinite(v)?v.toLocaleString():"more flights than any schedule allows";
+ $("pout").textContent=`Schedule ${n(g)} flights to finish ${need.toLocaleString()}.`;
+ $("pmore").innerHTML=`That would have been enough in at least 8 of every 10 past years. An average year loses ${pc(avg)||"0%"} to weather and needs ${n(want(avg))}. The worst year (${Y.find(y=>y[1]==worst)[0]}) lost ${pc(worst)||"0%"} and would need ${n(want(worst))}. This period has <b>${slots.toLocaleString()} flight slots</b>${g>slots?`, which is not enough. Add weeks, days or aircraft.`:slots==g?", exactly enough.":", which is enough."} Only weather is counted, not maintenance, crews or holidays.`;
+ $("pyears").innerHTML=bars([...Y].reverse().map(y=>[String(y[0]),y[1],`${y[0]}: ${y[2]} of ${y[3]} flights lost`,`${y[2]} of ${y[3]}`]),Math.max(worst,.001));
+ const key=JSON.stringify([wks,$("pd").value,D.flights.map((_,i)=>ON("pf"+i))]);
+ const K=wkCache[key]??=Array.from({length:52},(_,i)=>{const d=shift("2025-01-01",i*7),q=past(d.slice(5),len),t=q.reduce((a,y)=>[a[0]+y[2],a[1]+y[3]],[0,0]);return{d,v:t[1]?t[0]/t[1]:0,w:q.length?Math.max(...q.map(y=>y[1])):0}});
+ const mx=Math.max(...K.map(k=>k.v),.001),nm=d=>M[+d.slice(5,7)-1]+" "+ +d.slice(8),doy=Math.round((Date.parse("2025-"+(st.slice(5)=="02-29"?"02-28":st.slice(5)))-Date.parse("2025-01-01"))/864e5),sel=Math.min(51,Math.round(doy/7));
+ $("prank").textContent=`Average weather loss for a ${wks}-week period starting each week of the year. The dark bar is nearest your start date.`;
+ $("pweeks").innerHTML=K.map((k,i)=>`<div data-t="Starting ${nm(k.d)}: average ${pc(k.v)||"0%"}, worst year ${pc(k.w)||"0%"}"><i class="${i==sel?"sel":""}" style="height:${k.v/mx*120}px"></i><span>${i%9==0?M[+k.d.slice(5,7)-1]:""}</span></div>`).join("");
+ const o=[...K].sort((a,b)=>a.v-b.v),li=a=>a.map(k=>`${nm(k.d)} (${pc(k.v)||"0%"})`).join(", ");
+ $("pbest").textContent=`Lowest losses start: ${li(o.slice(0,4))}. Highest: ${li(o.slice(-4).reverse())}.`;
+}
+// ---- streaks: a bad day has at least one flight lost
+function streaks(){
+ const B=new Map;for(const d of days){const v=by.get(d).filter(r=>r[3]>=0);if(v.length)B.set(d,v.some(r=>r[3]==1))}
+ const ds=[...B.keys()],bad=ds.filter(d=>B.get(d)),base=bad.length/ds.length,rt=a=>a.length?a.filter(Boolean).length/a.length:0;
+ const after=d=>shift(d,1),nx=ds.filter(d=>B.has(after(d))),A=nx.filter(d=>B.get(d)).map(d=>B.get(after(d))),G=nx.filter(d=>!B.get(d)).map(d=>B.get(after(d)));
+ const pair=(i,j)=>{const o=[];for(const d of days){const L=by.get(d),a=L.find(r=>r[1]==i),b=L.find(r=>r[1]==j);if(a&&b&&a[3]==1&&b[3]>=0)o.push(b[3]==1)}return o};
+ $("stext").textContent=bad.length?`A bad day has at least one flight lost to weather. That is ${pc(base)} of flying days. After a bad day, the next day was also bad ${pc(rt(A))||"0%"} of the time, compared with ${pc(rt(G))||"0%"} after a good day.`:"No flights were lost with these settings.";
+ const X=[["Next day, after a bad day",A],["Next day, after a good day",G],["Afternoon, after a bad morning",pair(0,1)],["Night, after a bad afternoon",pair(1,2)]];
+ $("snext").innerHTML=bars(X.map(([n,a])=>[n,rt(a),`${a.filter(Boolean).length} of ${a.length} times`,`of ${a.length.toLocaleString()}`]),Math.max(.001,...X.map(x=>rt(x[1]))));
+ const runs=[];let c=[];for(const d of[...ds,null])if(d&&B.get(d))c.push(d);else{if(c.length)runs.push(c);c=[]}
+ const H=[1,2,3,4].map(n=>runs.filter(r=>n<4?r.length==n:r.length>3).length),tot=runs.length||1;
+ $("sruns").innerHTML=bars(H.map((h,i)=>[["1 flying day","2 in a row","3 in a row","4 or more"][i],h/tot,`${h} of ${runs.length} streaks`,h+" times"]),Math.max(.001,...H.map(h=>h/tot)));
+ runs.sort((a,b)=>b.length-a.length);$("slong").textContent=runs.length?`Longest: ${runs.slice(0,3).map(r=>r.length==1?r[0]:`${r.length} flying days, ${r[0]} to ${r[r.length-1]}`).join("; ")}. Weekends do not break a streak.`:"";
+}
+const all=()=>{judge();wkCache={};draw();show();plan();streaks()};
+for(const id of["swhere","swind","sgust","sts","sest","sdust"])$(id).onchange=all;
+for(const id of["pn","ps","pw","pd","pa",...D.flights.map((_,i)=>"pf"+i)])$(id).onchange=plan;
+all();
 }</script></body></html>
 '''
 
