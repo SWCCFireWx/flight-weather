@@ -6,7 +6,7 @@ on:
       mode:
         description: "What to run"
         type: choice
-        default: "Backfill (watch year by year)"
+        default: "Update (current year only)"
         options:
           - "Backfill (watch year by year)"
           - "Update (current year only)"
