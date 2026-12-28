@@ -6,7 +6,7 @@
 
 | Hazard | All flights | Worst months and flights | Worst weather patterns |
 |---|---|---|---|
-| Below the unit's minimums | 3.3% | Dec morning (10.6%), Jan morning (7.6%), Feb morning (6.2%) | Behind cold front (6.2%), No clear feature (5.6%) |
+| Below the unit's minimums | 6.4% | Jul night (19.7%), Aug afternoon (16.4%), Jul afternoon (15.2%) | Behind cold front (8.4%), Stationary front (8.0%) |
 | Gusts above 35 kt | 5.5% | Apr afternoon (19.0%), May afternoon (16.1%), Mar afternoon (13.6%) | Behind cold front (16.1%), Cold front (12.0%) |
 | Ceiling below 1,000 ft or visibility below 3 SM | 3.1% | Jan morning (8.5%), Dec morning (8.3%), Feb morning (6.2%) | Behind cold front (5.7%), No clear feature (4.4%) |
 | Ceiling 3,000 ft or lower, or visibility 5 SM or less | 7.1% | Jan morning (14.9%), Feb morning (12.7%), Dec morning (12.3%) | No clear feature (13.3%), Behind cold front (12.4%) |
@@ -17,30 +17,30 @@
 
 ## Flights below minimums
 
-Minimums used: ceiling below 500 ft, visibility below 2 SM, icing to the ground, severe weather, or severe turbulence reported. 389 flights were below. Turbulence is undercounted because few pilots file reports.
+Minimums used: ceiling below 500 ft, visibility below 2 SM, icing to the ground, severe weather, severe turbulence reported, or a thunderstorm overhead at an airport. 751 flights were below. Turbulence is undercounted because few pilots file reports.
 
 | Month | Morning | Afternoon | Night |
 |---|---|---|---|
-| Jan | 7.6% | 4.2% | 3.2% |
-| Feb | 6.2% | 3.7% | 2.3% |
-| Mar | 5.1% | 4.0% | 0.7% |
-| Apr | 3.8% | 5.2% | 1.8% |
-| May | 1.4% | 4.2% | 1.1% |
-| Jun | 1.2% | 5.3% | 1.5% |
-| Jul | 0.3% | 3.4% | 2.8% |
-| Aug | 0.6% | 2.3% | 0.4% |
-| Sep | 3.2% | 3.2% | 0.7% |
-| Oct | 3.7% | 3.7% | 1.4% |
-| Nov | 5.6% | 1.2% | 2.2% |
-| Dec | 10.6% | 4.3% | 5.0% |
+| Jan | 7.9% | 4.5% | 3.5% |
+| Feb | 6.2% | 4.0% | 2.3% |
+| Mar | 6.5% | 6.2% | 1.1% |
+| Apr | 5.8% | 7.3% | 2.5% |
+| May | 2.3% | 8.7% | 4.6% |
+| Jun | 1.5% | 10.8% | 5.5% |
+| Jul | 0.6% | 15.2% | 19.7% |
+| Aug | 4.0% | 16.4% | 10.2% |
+| Sep | 4.1% | 9.6% | 10.2% |
+| Oct | 4.8% | 7.6% | 4.2% |
+| Nov | 6.4% | 2.0% | 2.6% |
+| Dec | 11.1% | 4.6% | 5.0% |
 
-Reasons: Ceiling/visibility 237, Icing 41, Severe weather 83, Turbulence 86. A flight can have more than one.
+Reasons: Ceiling/visibility 237, Icing 41, Severe weather 83, Turbulence 86, Thunderstorm 421. A flight can have more than one.
 
 ## Bad-weather streaks
 
-A bad day has at least one flight below minimums. That is 7.4% of flying days. After a bad day, the next day was also bad 18% of the time (257 cases).
+A bad day has at least one flight below minimums. That is 14.9% of flying days. After a bad day, the next day was also bad 26% of the time (523 cases).
 
-Streaks of flying days in a row: 1 day = 219, 2 days = 26, 3 days = 10, 4+ days = 2. Longest: 4, from 2011-12-19 to 2011-12-22.
+Streaks of flying days in a row: 1 day = 367, 2 days = 72, 3 days = 20, 4+ days = 11. Longest: 10, from 2014-07-01 to 2014-07-14.
 
 ## Turbulence estimate compared with pilot reports
 
