@@ -1,0 +1,26 @@
+# Backfill progress
+
+`[--------------------]` **0 of 16 years**
+
+Updated Dec 28, 2026 at 09:14 Mountain time. Refresh this page to see new years.
+
+| Year | Status | Flights | ABQ | Double Eagle | Belen | Balloon | Surface analysis | Highest gust | Below minimums |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026 | Downloading | | | | | | | | |
+| 2025 | Waiting | | | | | | | | |
+| 2024 | Waiting | | | | | | | | |
+| 2023 | Waiting | | | | | | | | |
+| 2022 | Waiting | | | | | | | | |
+| 2021 | Waiting | | | | | | | | |
+| 2020 | Waiting | | | | | | | | |
+| 2019 | Waiting | | | | | | | | |
+| 2018 | Waiting | | | | | | | | |
+| 2017 | Waiting | | | | | | | | |
+| 2016 | Waiting | | | | | | | | |
+| 2015 | Waiting | | | | | | | | |
+| 2014 | Waiting | | | | | | | | |
+| 2013 | Waiting | | | | | | | | |
+| 2012 | Waiting | | | | | | | | |
+| 2011 | Waiting | | | | | | | | |
+
+The airport, balloon and surface analysis columns show the share of flights with data. Belen is low for 2018 because it has no reports from early November 2018 to January 11, 2019.
