@@ -21,7 +21,7 @@ on:
   push:
     paths: ["outcomes.xlsx"]  # runs by itself when outcomes are uploaded
   schedule:
-    - cron: "17 13 3 * *"   # 3rd of each month, 13:17 UTC
+    - cron: "17 13 * * 6"   # every Saturday, 13:17 UTC
 
 permissions:
   contents: write
@@ -44,6 +44,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           START_YEAR: ${{ inputs.start_year || '2011' }}
           REDOWNLOAD: ${{ inputs.redownload }}
+          PUBLISH_SITE: ${{ vars.PUBLISH_SITE }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -60,3 +61,24 @@ jobs:
           git diff --cached --quiet || git commit -m "Update flight weather history"
           git pull --rebase --autostash
           git push
+      - name: Package the web page
+        if: vars.PUBLISH_SITE == 'yes'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  # Off unless you add a repository variable named PUBLISH_SITE with the value yes.
+  # The web page is PUBLIC, even when the repository is private.
+  publish:
+    needs: update
+    if: vars.PUBLISH_SITE == 'yes'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
