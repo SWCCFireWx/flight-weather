@@ -44,6 +44,7 @@ LOOKBACK_MIN = 15    # also use a report issued up to 15 min before the weather 
 
 # The unit's weather minimums. These are starting values for the Minimums tab.
 MIN_CEILING_FT, MIN_VIS_SM = 500, 2     # cancel when below either one
+MIN_WHERE = "ABQ at takeoff"            # or "ABQ only" (whole flight) or "Any airport"
 MIN_SITES = 1                           # airports that must be below them
 COUNT_THUNDERSTORMS = True              # overhead only (METAR code TS); nearby storms (VCTS) are shown, not counted
 SEVERE_GUST_KT = 50                     # counted as severe weather
@@ -52,7 +53,8 @@ PIREP_MAX_FT = 10000                    # ignore pilot reports above the height 
 
 # Turbulence estimate, from National Weather Service training rules of thumb:
 # mountain-top wind 25-50 kt = moderate, above 50 = severe; surface wind above 30 = moderate, above 45 = severe.
-RIDGE_MOD_KT, RIDGE_SEV_KT, SFC_MOD_KT, SFC_SEV_KT = 25, 50, 30, 45
+# The surface severe cutoff is set lower than that, at 35 kt.
+RIDGE_MOD_KT, RIDGE_SEV_KT, SFC_MOD_KT, SFC_SEV_KT = 25, 50, 30, 35
 DUST_CODES = ("BLDU", "BLSA", "DU", "DS", "SS", "PO", "SA")
 
 # Belen's identifier changed from E80 to BRG when the station was replaced.
@@ -780,7 +782,7 @@ def write_findings(rows, path, start, end):
           "## When each hazard is most common", "", "| Hazard | All flights | Worst months and flights | Worst weather patterns |", "|---|---|---|---|"]
     L_ += [f"| {a} | {b:.1%} | {c} | {d} |" for a, b, c, d in hazard_patterns(rows)]
     yes = [q for q in rows if q["bm"] == "Yes"]
-    L_ += ["", "## Flights below minimums", "", f"Minimums used: ceiling below {MIN_CEILING_FT} ft, visibility below {MIN_VIS_SM} SM, icing to the ground, "
+    L_ += ["", "## Flights below minimums", "", f"Minimums used: ceiling below {MIN_CEILING_FT} ft, visibility below {MIN_VIS_SM} SM (judged at: {MIN_WHERE}), icing to the ground, "
            f"severe weather, severe turbulence reported{", or a thunderstorm overhead at an airport" if COUNT_THUNDERSTORMS else ""}. {len(yes):,} flights were below. Turbulence is undercounted because few pilots file reports.", "",
            "| Month | " + " | ".join(FL) + " |", "|---|" + "---|" * len(FL)]
     for m in range(1, 13):
@@ -814,11 +816,23 @@ def write_findings(rows, path, start, end):
     Path(path).write_text("\n".join(L_) + "\n", encoding="utf-8")
 
 
+def low_cv(x):
+    """Ceiling or visibility below minimums in one report or set of reports."""
+    return bool(x) and ((x["ceil"] is not None and x["ceil"] < MIN_CEILING_FT) or (x["vis"] is not None and x["vis"] < MIN_VIS_SM))
+
+
+def low_places(row):
+    """Below ceiling/visibility minimums at: any airport, ABQ all flight, ABQ at takeoff."""
+    return (sum(low_cv(w) for w in row["sites"].values()) >= MIN_SITES, low_cv(row["sites"]["ABQ"]), low_cv(row["tk"]))
+
+
+WHERE = ["Any airport", "ABQ only", "ABQ at takeoff"]
+
+
 def minimum_reasons(row):
     """Which of the unit's minimums a flight broke, at the starting settings."""
-    hz, sv = row["hz"], row["sites"].values()
-    n_low = sum((w["ceil"] is not None and w["ceil"] < MIN_CEILING_FT) or (w["vis"] is not None and w["vis"] < MIN_VIS_SM) for w in sv)
-    return [n for n, t in (("Ceiling/visibility", n_low >= MIN_SITES), ("Icing", hz["ice"]), ("Severe weather", bool(hz["sev"])),
+    hz = row["hz"]
+    return [n for n, t in (("Ceiling/visibility", low_places(row)[WHERE.index(MIN_WHERE)]), ("Icing", hz["ice"]), ("Severe weather", bool(hz["sev"])),
                            ("Turbulence", hz["tb"].startswith(("Severe", "Extreme"))), ("Thunderstorm", COUNT_THUNDERSTORMS and hz["ts"] == "Overhead")) if t]
 
 
@@ -1004,14 +1018,14 @@ def write_weather_workbook(rows, path, start, end):
     for i, (nm, label, v, how) in enumerate([
         ("min_ceiling", "Ceiling is below (ft above ground)", MIN_CEILING_FT, "Lowest broken, overcast or obscured layer reported during the flight."),
         ("min_visibility", "Visibility is below (statute miles)", MIN_VIS_SM, "Lowest visibility reported during the flight."),
-        ("min_airports", "Airports that must be below either one", MIN_SITES, "1 = any of ABQ, Double Eagle or Belen. Use 3 to require all three."),
+        ("min_airports", "Airports that must be below either one", MIN_SITES, "Only used when the last setting below is Any airport. 1 = any of ABQ, Double Eagle or Belen; 3 = all three."),
         ("min_icing", "Icing above trace that reaches the ground", "Yes", "Estimate: freezing rain, drizzle or fog reported, or a balloon icing layer near the ground with a ceiling at or below 2,000 ft and ABQ at or below 32 F. Intensity is not measured."),
         ("min_severe", "Severe weather", "Yes", f"NWS severe thunderstorm or tornado warning covering an airport, a funnel cloud or tornado report, or a gust of {SEVERE_GUST_KT} kt or more."),
         ("min_turbulence", "Severe or extreme turbulence reported", "Yes", f"Pilot reports only, within about 45 nm and 1 hour, at or below {PIREP_MAX_FT:,} ft or with no altitude given. Few flights have one, so a blank does not mean smooth."),
         ("min_moderate", "Also count moderate turbulence reports", "No", "Moderate in a heavier aircraft can be severe for a Category I aircraft. Set to Yes for a stricter count."),
         ("min_thunderstorm", "Thunderstorm overhead at an airport", "Yes" if COUNT_THUNDERSTORMS else "No", "Overhead (TS) at any of the three airports. A storm only in the vicinity (VCTS) is shown on the Flights tab as Nearby but does not count."),
         ("min_estimate", "Also count estimated severe turbulence", "No", f"Estimate from wind alone: above {RIDGE_SEV_KT} kt near 10,000 ft on the balloon, or a surface gust above {SFC_SEV_KT} kt."),
-        ("min_where", "Where ceiling and visibility are judged", "Any airport", "Any airport, ABQ only (whole flight), or ABQ at takeoff (last ABQ report before takeoff)."),
+        ("min_where", "Where ceiling and visibility are judged", MIN_WHERE, "Any airport, ABQ only (whole flight), or ABQ at takeoff (last ABQ report before takeoff)."),
     ]):
         Q.write(4 + i, 0, label, lab); Q.write(4 + i, 1, v, edit); Q.write(4 + i, 2, how, lab)
         wb.define_name(nm, f"=Minimums!$B${5 + i}")
@@ -1176,7 +1190,7 @@ def write_weather_workbook(rows, path, start, end):
         ("Flight category", "VFR, MVFR (ceiling 1,000-3,000 ft or visibility 3-5 miles), IFR (below 1,000 ft or 3 miles), LIFR (below 500 ft or 1 mile)."),
         ("Weather pattern", f"From NOAA's surface analysis nearest the middle of the flight, issued every 3 hours. The first match wins: cold front that crossed ABQ in the last 12 hours (Behind cold front); cold front within {COLD_NM} nm or other front within {FRONT_NM} nm; low within {LOW_NM} nm; surface trough within {TROUGH_NM} nm; then whichever of the nearest high or low is closer, within {HIGH_NM} nm. It is an automatic label, so check the linked chart for days that matter."),
         ("Upper-level flow", "Wind near 18,000 ft (500 mb) from the ABQ balloon. Southwest flow often means an upper trough to the west; northwest flow often means it has passed or a ridge is to the west."),
-        ("Turbulence estimate", f"From wind alone, using National Weather Service training rules of thumb. Moderate likely: {RIDGE_MOD_KT} kt or more near 10,000 ft on the nearest balloon, or sustained surface wind above {SFC_MOD_KT} kt. Severe possible: above {RIDGE_SEV_KT} kt near 10,000 ft, or a surface gust above {SFC_SEV_KT} kt. It is not an observation and does not count against minimums unless turned on."),
+        ("Turbulence estimate", f"From wind alone, based on National Weather Service training rules of thumb, with a lower surface cutoff for severe. Moderate likely: {RIDGE_MOD_KT} kt or more near 10,000 ft on the nearest balloon, or sustained surface wind above {SFC_MOD_KT} kt. Severe possible: above {RIDGE_SEV_KT} kt near 10,000 ft, or a surface gust above {SFC_SEV_KT} kt. It is not an observation and does not count against minimums unless turned on."),
         ("Blowing dust", "Reported: a dust or sand code at an airport. Likely: visibility under 7 miles with 25 kt or more, very dry air, and no code other than haze. Automated sites often cannot report dust."),
         ("Airports", "ABQ (Sunport), AEG (Double Eagle II) and Belen. Belen reported as E80 through early November 2018 and as BRG from January 11, 2019, so it has no reports in between."),
         ("Ceiling", "'none' (stored as 99999) means no broken or overcast layer was reported. Automated stations do not see cloud above about 12,000 ft."),
@@ -1196,9 +1210,8 @@ def write_weather_workbook(rows, path, start, end):
 # ------------------------------------------------------------------ WEB PAGE
 def web_bits(q, why):
     """Flags the page combines when the viewer changes what counts as a weather cancel."""
-    low = lambda x: bool(x) and ((x["ceil"] is not None and x["ceil"] < MIN_CEILING_FT) or (x["vis"] is not None and x["vis"] < MIN_VIS_SM))
     hz = q["hz"]
-    return sum(1 << k for k, t in enumerate(("Ceiling/visibility" in why, low(q["sites"]["ABQ"]), low(q["tk"]), "Icing" in why, "Severe weather" in why,
+    return sum(1 << k for k, t in enumerate((*low_places(q), "Icing" in why, "Severe weather" in why,
                                              "Turbulence" in why, hz["ts"] == "Overhead", hz["est"].startswith("Severe"), bool(hz["dust"]))) if t)
 
 
@@ -1230,7 +1243,8 @@ def write_dashboard(rows, path, note="", findings="", hosted=False, covered=None
             "built": f"{nice(now)} at {now:%H:%M} Mountain time", "stamp": now.isoformat(timespec="seconds"),
             "findings": findings, "hosted": hosted, "sites": list(SITES), "xlsx": OUTPUT,
             "from": min(q["date"] for q in rows).replace(day=1).isoformat(), "today": now.date().isoformat(), "to": covered.isoformat(),
-            "limits": [MIN_CEILING_FT, MIN_VIS_SM], "top": PIREP_MAX_FT, "ts": COUNT_THUNDERSTORMS, "pad": [pad(f) for f in FL], "window": window_text(),
+            "limits": [MIN_CEILING_FT, MIN_VIS_SM], "top": PIREP_MAX_FT, "ts": COUNT_THUNDERSTORMS, "where": WHERE.index(MIN_WHERE), "turb": [RIDGE_SEV_KT, SFC_SEV_KT],
+            "off": [d.isoformat() for d in (date(now.year, 1, 1) + timedelta(days=i) for i in range(366 * 5)) if d.weekday() < 5 and day_off(d)], "fri": [int(4 in SCHEDULE[f]["days"]) for f in FL], "pad": [pad(f) for f in FL], "window": window_text(),
             "start": nice(min(q["date"] for q in rows)), "end": nice(max(q["date"] for q in rows)),
             "mins": f"a ceiling below {MIN_CEILING_FT:,} ft, visibility below {MIN_VIS_SM} miles, icing to the ground, severe weather, or severe turbulence reported"}
     Path(path).write_text(PAGE.replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("</", "<\\/")), encoding="utf-8")
@@ -1344,7 +1358,7 @@ section{background:var(--panel);border-radius:8px;padding:22px;margin-bottom:18p
 .f{border:1px solid var(--line);border-radius:8px;padding:16px}.f h3{margin:0 0 2px;font-size:18px}.f dl{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;margin:10px 0;font-size:15px}.f dt{color:var(--dim)}.f dd{margin:0;text-align:right;overflow-wrap:anywhere}
 .tag{display:inline-block;font-weight:700;padding:2px 9px;border-radius:4px;border:1px solid var(--line);font-size:14px}.tag.bad{background:#b52f18;border-color:#b52f18;color:#fff}a{color:inherit}
 #tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--bg);padding:6px 10px;border-radius:5px;font-size:14px;display:none;z-index:5;max-width:240px}
-.checks{display:flex;flex-wrap:wrap;gap:6px 22px;margin:4px 0 8px}.checks label{display:flex;align-items:center;gap:8px;min-height:44px;color:var(--ink);font-size:16px}.checks input{width:20px;min-height:20px;accent-color:#b52f18}input[type=number]{width:9.5em}.big{font-size:clamp(22px,3vw,30px);line-height:1.2;font-weight:700;margin:14px 0 6px;max-width:34ch}.flat h3{font-size:16px;margin:12px 0 6px}.cols.wk{grid-template-columns:repeat(52,minmax(0,1fr));gap:1px 2px;height:150px}.cols.wk span{border:0;font-size:12px;height:20px;white-space:nowrap;overflow:visible;width:0}[hidden]{display:none!important}
+.checks{display:flex;flex-wrap:wrap;gap:6px 22px;margin:4px 0 8px}.checks label{display:flex;align-items:center;gap:8px;min-height:44px;color:var(--ink);font-size:16px}.checks input{width:20px;min-height:20px;accent-color:#b52f18}input[type=number]{width:9.5em}.big{font-size:clamp(22px,3vw,30px);line-height:1.2;font-weight:700;margin:14px 0 6px;max-width:34ch}.flat h3{font-size:16px;margin:12px 0 6px}.cols.wk{grid-template-columns:repeat(52,minmax(0,1fr));gap:1px 2px;height:150px}.cols.wk span{border:0;font-size:12px;height:20px;white-space:nowrap;overflow:visible;width:0}.cols.wk i.sel{background:var(--ink)}[hidden]{display:none!important}
 .lead h2{font-size:clamp(25px,3.4vw,36px);line-height:1.1;max-width:26ch;margin:26px 0 8px}.bar{align-items:end}.go{background:#b52f18;border-color:#b52f18;color:#fff;font-weight:700}
 textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}summary{cursor:pointer;min-height:32px}
 .grid{border-spacing:0;font-size:14px;margin:10px 0 18px}.grid th,.grid td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}.grid th{color:var(--dim);font-size:13px}.grid tr.on td{background:color-mix(in oklab,#b52f18 13%,var(--panel))}.grid input{width:6em;min-height:36px;padding:3px 8px}.grid tfoot td{border-top:2px solid var(--ink)}.grid button{min-height:32px;padding:2px 8px;font-size:14px}.sub{font-size:17px;margin:20px 0 0}
@@ -1365,6 +1379,13 @@ textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid va
 <div class="scroll"><table class="grid" id="mt"></table></div>
 <h3 class="sub">Every week of the year</h3><p class="dim">All years together. Hover or tap a bar for the count.</p><div class="cols wk" id="pweeks"></div>
 <div class="bar"><button id="mx">Download these percentages in Excel</button></div></section>
+<section><h2>Pick a start date and length</h2><p class="dim">The same dates in past years, for the days and flight times chosen in the section above.</p>
+<div class="bar"><label>Start date<input type="date" id="ps"></label><label>Weeks<input type="number" id="pw" min="1" max="26" value="4"></label></div>
+<p class="big" id="vout" role="status"></p><p id="vmore"></p>
+<div class="two flat"><div><h3>By year</h3><p class="dim">0% means no flight with reports broke the criteria.</p><div id="vyears"></div></div><div><h3>Starting at other times of year</h3><p class="dim" id="vrank"></p><div class="cols wk" id="vweeks"></div><p class="dim" id="vbest"></p></div></div></section>
+<section><h2>Plan by month</h2><p class="dim">Uses the days and flight times chosen under "Flights that may have been cancelled". Change any month's goal in the table.</p>
+<div class="bar"><label>Year<select id="my"></select></label><label>Flights needed each month<input type="number" id="mg" min="0" max="5000" value="40"></label><label>Aircraft per flight time<input type="number" id="pa" min="1" max="20" value="1"></label><button id="px">Download plan in Excel</button></div>
+<p class="big" id="mout" role="status"></p><p id="mnote"></p><div class="scroll"><table class="grid" id="pt"></table></div><p class="dim">"Should get done" would have held up in at least 8 of every 10 past years. Federal holidays are left out.</p></section>
 <section><h2>Look up days</h2><p class="dim">Pick one day to see everything about it, or a range to compare flights.</p>
 <div class="bar"><label>From<input type="date" id="from"></label><label>To<input type="date" id="to"></label><label>Flights<select id="dflt"><option value="-1">All flights</option></select></label><button id="prev">Previous day</button><button id="next">Next day</button></div>
 <details id="listbox"><summary>Use a list of dates instead</summary><label for="list">Paste dates, such as 12/14/2015 or 2015-12-14, one per line or separated by commas</label><textarea id="list" rows="4"></textarea><div class="bar"><button id="uselist">Show these dates</button><button id="clearlist">Clear list</button></div></details>
@@ -1375,7 +1396,7 @@ textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid va
 <section><h2>By weather pattern</h2><p class="dim">Share of flights under each pattern</p><div id="pats"></div></section></div>
 <section><h2>Bad-weather streaks</h2><p id="stext"></p><div class="two flat"><div><h3>What tends to follow</h3><div id="snext"></div></div><div><h3>How long streaks last</h3><div id="sruns"></div></div></div><p class="dim" id="slong"></p></section>
 <section><h2>Every month, year by year</h2><p class="dim">Darker means more flights affected. Hover or tap a cell for the count.</p><div class="scroll"><table class="heat" id="heat"></table></div></section>
-<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. <span id="win"></span> Below minimums means <span id="mins"></span>. The turbulence estimate comes from wind alone, using National Weather Service training rules of thumb: severe is possible above 50 kt near 10,000 ft or with surface gusts above 45 kt. It is not an observation. Pilot reports from above 10,000 ft are ignored; mountain-top wind near that height still counts because it stirs up the air below. Airport reports may not match conditions at remote landing sites. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
+<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. <span id="win"></span> Below minimums means <span id="mins"></span>. The turbulence estimate comes from wind alone: severe is possible above <span id="trk"></span> kt near 10,000 ft or with surface gusts above <span id="tsk"></span> kt. It is not an observation. Pilot reports from above 10,000 ft are ignored; mountain-top wind near that height still counts because it stirs up the air below. Airport reports may not match conditions at remote landing sites. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
 </main><div id="tip"></div>
 <script>{
 const D=__DATA__;
@@ -1393,7 +1414,7 @@ function judge(){const w=+$("swhere").value,wl=LIM("swind"),gl=LIM("sgust"),ts=O
 const T=[["Below minimums","below minimums",r=>r[3]],["Gusts above 35 kt","with gusts above 35 kt",r=>r[7]>35?1:0],["Ceiling below 1,000 ft or visibility below 3 miles","with low ceilings or visibility",r=>/IFR/.test(r[8])&&r[8]!="MVFR"?1:0],["Thunderstorm overhead or nearby","with a thunderstorm overhead or nearby",r=>r[16]?1:0],["Thunderstorm overhead","with a thunderstorm overhead",r=>r[16]>1?1:0],["Blowing dust, reported or likely","with blowing dust",r=>r[31]?1:0],["Severe turbulence possible (estimate)","windy enough for severe turbulence",r=>/^Sev/.test(r[30])?1:0]];
 $("measure").innerHTML=T.map((t,i)=>`<option value="${i}">${t[0]}</option>`).join("");
 for(const id of["flight","dflt"])$(id).innerHTML+=D.flights.map((f,i)=>`<option value="${i}">${esc(f)}</option>`).join("");$("when").textContent=`${R.length.toLocaleString()} scheduled flights, ${D.start} to ${D.end}. Updated ${D.built}.`;
-if(D.note){$("note").textContent=D.note;$("note").hidden=false}
+$("trk").textContent=D.turb[0];$("tsk").textContent=D.turb[1];if(D.note){$("note").textContent=D.note;$("note").hidden=false}
 const pc=v=>v==null?"":v>0&&v<.0995?(v*100).toFixed(1)+"%":Math.round(v*100)+"%";
 const rate=a=>a[1]?a[0]/a[1]:null;
 function draw(){
@@ -1556,6 +1577,61 @@ $("mx").onclick=async()=>{
  {name:"By reason",widths:[12,...REASONS.map(()=>18)],rows:[["Month (%)",...REASONS],...T.map((r,m)=>[LONG[m],...r.w.map(n=>r1([n,r.t[1]]))]),["Year",...REASONS.map((_,i)=>r1([T.reduce((x,r)=>x+r.w[i],0),all[1]]))]]},
  {name:"Notes",widths:[24,110],rows:[["Item","Detail"],["What this shows","The share of past flights that broke at least one weather criterion. It is not a record of actual cancellations."],["Weather criteria",D.mins],["Flights",D.flights.filter((_,i)=>ON("pf"+i)).join(", ")+", "+($("pd").value=="4"?"Monday to Thursday":"Monday to Friday")+", federal holidays left out"],["Dates",`${D.start} to ${D.end}`],["Reasons","A flight can have more than one reason."],["Sources","Iowa Environmental Mesonet and NOAA Weather Prediction Center"]]}];
  const a=document.createElement("a");a.href=URL.createObjectURL(await book(S));a.download="ABQ_weather_cancel_percentages.xlsx";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3e4)};
+// ---- chosen start date and number of weeks, compared across years
+{let d=D.today;while(dow(d)!="Mon")d=shift(d,1);$("ps").value=d}
+function period(){
+ const st=$("ps").value,w=Math.round(+$("pw").value),L=chosen(),by1={};
+ for(const id of["vmore","vyears","vrank","vweeks","vbest"])$(id).textContent="";
+ if(!L.length){$("vout").textContent="Pick at least one flight time in the section above.";return}
+ if(!st||!(w>=1&&w<=26)){$("vout").textContent="Pick a start date and 1 to 26 weeks.";return}
+ for(const r of L)add(by1[r[0]]??=[0,0],r);
+ const len=w*7,y0=+D.from.slice(0,4),y1=+D.to.slice(0,4),sum=a=>a.reduce((x,v)=>[x[0]+v[1][0],x[1]+v[1][1]],[0,0]);
+ const past=md=>{const o=[];for(let y=y0;y<=y1;y++){let d=y+"-"+(md=="02-29"?"02-28":md);const e=shift(d,len-1);if(d<D.from||e>D.to)continue;const t=[0,0];for(;d<=e;d=shift(d,1)){const v=by1[d];if(v){t[0]+=v[0];t[1]+=v[1]}}if(t[1])o.push([y,t])}return o};
+ const Y=past(st.slice(5)),nm=d=>M[+d.slice(5,7)-1]+" "+ +d.slice(8),lg=d=>LONG[+d.slice(5,7)-1]+" "+ +d.slice(8),en=shift(st,len-1);
+ if(!Y.length){$("vout").textContent="There is not enough past data for these dates.";return}
+ const sp=en.slice(0,4)>st.slice(0,4),lb=y=>sp?y+"-"+String(y+1).slice(2):String(y),t=sum(Y),o=[...Y].sort((a,b)=>rate(a[1])-rate(b[1])),lo=o[0],hi=o[o.length-1];
+ $("vout").textContent=`${pc(rate(t))} of flights from ${lg(st)} to ${lg(en)} may have been cancelled by weather`;
+ $("vmore").textContent=`That is ${of(t)} flights over ${Y.length} years. By year, it ranged from ${pc(rate(lo[1]))} (${lb(lo[0])}) to ${pc(rate(hi[1]))} (${lb(hi[0])}). Federal holidays are left out.`;
+ $("vyears").innerHTML=bars([...Y].reverse().map(([y,v])=>[lb(y),rate(v),`${lb(y)}: ${of(v)} flights`,of(v)]),Math.max(.001,rate(hi[1])));
+ const K=Array.from({length:52},(_,i)=>{const d=shift("2025-01-01",i*7),q=past(d.slice(5)),v=sum(q);return{d,v,p:rate(v)||0,h:Math.max(0,...q.map(x=>rate(x[1])))}}),mx=Math.max(.001,...K.map(k=>k.p));
+ const day=Math.round((Date.parse("2025-"+(st.slice(5)=="02-29"?"02-28":st.slice(5)))-Date.parse("2025-01-01"))/864e5),sel=Math.min(51,Math.round(day/7));
+ $("vrank").textContent=`Share of flights that may have been cancelled in a ${w}-week period, by the week it starts. The dark bar is nearest your start date.`;
+ $("vweeks").innerHTML=K.map((k,i)=>`<div data-t="Starting ${nm(k.d)}: ${pc(k.p)}, ${of(k.v)} flights. Highest year ${pc(k.h)}"><i class="${i==sel?"sel":""}" style="height:${k.p/mx*120}px"></i><span>${i%9==0?M[+k.d.slice(5,7)-1]:""}</span></div>`).join("");
+ const z=[...K].sort((a,b)=>a.p-b.p),li=a=>a.map(k=>`${nm(k.d)} (${pc(k.p)})`).join(", ");
+ $("vbest").textContent=`Lowest when starting: ${li(z.slice(0,4))}. Highest: ${li(z.slice(-4).reverse())}.`;
+}
+// ---- plan by month
+const OFF=new Set(D.off),nd=d=>{const w=new Date(d+"T12:00:00Z").getUTCDay();return w>0&&w<=+$("pd").value&&!OFF.has(d)};
+const clip=(id,lo,hi,df)=>{const v=Math.round(+$(id).value);return v>=lo&&v<=hi?v:df};
+{const y=+D.today.slice(0,4),n=+D.today.slice(5,7)>9?y+1:y;$("my").innerHTML=[0,1,2,3].map(i=>`<option${y+i==n?" selected":""}>${y+i}</option>`).join("")}
+const goals=Array(12).fill(40);let planRows=[];
+const slotsIn=(d,e,air)=>{let n=0;for(;d<=e;d=shift(d,1))if(nd(d))D.flights.forEach((f,k)=>{if(ON("pf"+k)&&!(D.fri[k]==0&&dow(d)=="Fri"))n+=air});return n};
+const last=(y,m)=>shift(m==11?(+y+1)+"-01-01":y+"-"+String(m+2).padStart(2,"0")+"-01",-1),p2=n=>String(n).padStart(2,"0");
+function monthly(){
+ const y=$("my").value,air=clip("pa",1,20,0),F=D.flights.map((_,i)=>ON("pf"+i));planRows=[];
+ if(!air||!F.some(Boolean)){$("mout").textContent=air?"Pick at least one flight time under \"Flights that may have been cancelled\".":"Enter 1 to 20 aircraft.";$("mnote").textContent="";$("pt").innerHTML="";return}
+ const past=monthTable(chosen());
+ for(let m=0;m<12;m++){
+  const h=Object.entries(past[m].y).filter(([k])=>k+"-"+p2(m+1)<D.to.slice(0,7)).map(([k,v])=>[k,rate(v),v[0],v[1]]);
+  const s=h.map(x=>x[1]).sort((a,b)=>a-b),t=h.reduce((a,x)=>[a[0]+x[2],a[1]+x[3]],[0,0]);
+  const avg=t[1]?t[0]/t[1]:0,p80=s.length?s[Math.ceil(.8*s.length)-1]:0,wst=s.length?s[s.length-1]:0,g=goals[m],up=p=>p>=1?Infinity:Math.ceil(g/(1-p)-1e-9);
+  const sl=slotsIn(y+"-"+p2(m+1)+"-01",last(y,m),air);planRows.push({m,g,sl,avg,p80,wst,need:up(p80),bad:up(wst),can:Math.floor(sl*(1-p80)+1e-9)})}
+ const fits=r=>r.need<=r.sl,cells=r=>[fits(r)?`<b>${r.need}</b>`:`<b>All ${r.sl}</b>`,fits(r)?String(r.g):`<b>${r.can} (${r.g-r.can} short)</b>`,r.sl,pc(r.avg)||"0%"];
+ if(!$("g0"))$("pt").innerHTML=`<thead><tr>${["Month","Flights needed","Flights to schedule","Should get done","Room for","Usual weather loss"].map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${planRows.map(r=>`<tr class="${fits(r)?"":"on"}"><td>${LONG[r.m]}</td><td><input type="number" class="goal" id="g${r.m}" aria-label="Flights needed in ${LONG[r.m]}" min="0" max="5000" value="${r.g}"></td>${cells(r).map(c=>`<td>${c}</td>`).join("")}</tr>`).join("")}</tbody><tfoot><tr></tr></tfoot>`;
+ else planRows.forEach(r=>{const q=$("g"+r.m),tr=q.closest("tr");if(q!==document.activeElement)q.value=r.g;tr.className=fits(r)?"":"on";cells(r).forEach((c,i)=>tr.cells[i+2].innerHTML=c)});
+ const sum=f=>planRows.reduce((a,r)=>a+f(r),0),G=sum(r=>r.g),N=sum(r=>fits(r)?r.need:r.sl),done=sum(r=>fits(r)?r.g:r.can),short=planRows.filter(r=>!fits(r));
+ $("pt").tFoot.rows[0].innerHTML=["Year",G,N,done,sum(r=>r.sl),""].map(c=>`<td><b>${c.toLocaleString()}</b></td>`).join("");
+ $("mout").textContent=short.length?`Your ${y} goal is ${G.toLocaleString()} flights. Expect to finish about ${done.toLocaleString()}.`:`Schedule ${N.toLocaleString()} flights in ${y} to finish ${G.toLocaleString()}.`;
+ $("mnote").textContent=short.length?`${short.length==12?"No month has":short.length==1?LONG[short[0].m]+" does not have":short.length+" months (shaded) do not have"} enough room for the goal${short.length==12?"":", even using every flight time"}. Lower the goal in those months, or add aircraft, days or flight times.`:"Every month has enough room.";
+}
+$("my").onchange=()=>monthly();
+$("mg").onchange=()=>{const v=Math.round(+$("mg").value);if($("mg").value!==""&&v>=0&&v<=5000){goals.fill(v);monthly()}};
+$("pt").onchange=e=>{if(!e.target.classList.contains("goal"))return;const m=+e.target.id.slice(1),v=Math.round(+e.target.value);if(e.target.value!==""&&v>=0&&v<=5000)goals[m]=v;e.target.value=goals[m];monthly()};
+$("px").onclick=async()=>{if(!planRows.length)return;const y=$("my").value,r2=v=>Math.round(v*1000)/10;
+ const ok=r=>r.need<=r.sl,T=f=>planRows.reduce((a,r)=>a+f(r),0),fl=D.flights.filter((_,i)=>ON("pf"+i)).join(", "),nd2=r=>ok(r)?r.need:r.sl,dn=r=>ok(r)?r.g:r.can;
+ const S=[{name:"Monthly plan",widths:[12,12,12,12,10,12,14,18],rows:[["Month","Flights needed","Flights to schedule","Should get done","Short by","Room for","Usual weather loss (%)","Worst year loss (%)"],...planRows.map(r=>[LONG[r.m],r.g,nd2(r),dn(r),r.g-dn(r),r.sl,r2(r.avg),r2(r.wst)]),["Year",T(r=>r.g),T(nd2),T(dn),T(r=>r.g-dn(r)),T(r=>r.sl)]]},
+ {name:"Notes",widths:[24,110],rows:[["Item","Detail"],["Year planned",y],["Flights",`${fl}, ${$("pd").value=="4"?"Monday to Thursday":"Monday to Friday"}, ${$("pa").value} aircraft per flight time`],["Flights to schedule","Enough to finish the flights needed in at least 8 of every 10 past years, or every open flight time if there is not enough room"],["Should get done","Held up in at least 8 of every 10 past years"],["Lost to weather",D.mins],["Left out","Federal holidays. Maintenance and crew limits are not counted."],["Past data",`${D.start} to ${D.end}`]]}];
+ const a=document.createElement("a");a.href=URL.createObjectURL(await book(S));a.download=`ABQ_flight_plan_${y}.xlsx`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3e4)};
 // ---- streaks: a bad day has at least one flight that may have been cancelled
 function streaks(){
  const B=new Map;for(const d of days){const v=by.get(d).filter(r=>r[3]>=0);if(v.length)B.set(d,v.some(r=>r[3]==1))}
@@ -1570,10 +1646,12 @@ function streaks(){
  $("sruns").innerHTML=bars(H.map((h,i)=>[["1 flying day","2 in a row","3 in a row","4 or more"][i],h/tot,`${h} of ${runs.length} streaks`,h+" times"]),Math.max(.001,...H.map(h=>h/tot)));
  runs.sort((a,b)=>b.length-a.length);$("slong").textContent=runs.length?`Longest: ${runs.slice(0,3).map(r=>r.length==1?r[0]:`${r.length} flying days, ${r[0]} to ${r[r.length-1]}`).join("; ")}. Weekends do not break a streak.`:"";
 }
-$("sts").checked=D.ts;
-const all=()=>{judge();draw();show();share();streaks()};
+$("sts").checked=D.ts;$("swhere").value=D.where;
+const all=()=>{judge();draw();show();share();period();monthly();streaks()};
 for(const id of["swhere","swind","sgust","sts","sest","sdust"])$(id).onchange=all;
-for(const id of["per","cf","ct","pd",...D.flights.map((_,i)=>"pf"+i)])$(id).onchange=share;
+for(const id of["per","cf","ct","pd",...D.flights.map((_,i)=>"pf"+i)])$(id).onchange=()=>{share();period();monthly()};
+for(const id of["ps","pw"])$(id).onchange=period;
+$("pa").onchange=()=>monthly();
 all();
 }</script></body></html>
 '''
