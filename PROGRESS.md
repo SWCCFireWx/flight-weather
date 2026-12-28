@@ -1,8 +1,8 @@
 # Backfill progress
 
-`[##################--]` **14 of 16 years**
+`[###################-]` **15 of 16 years**
 
-Updated Dec 28, 2026 at 09:48 Mountain time. Refresh this page to see new years.
+Updated Dec 28, 2026 at 09:49 Mountain time. Refresh this page to see new years.
 
 | Year | Status | Flights | ABQ | Double Eagle | Belen | Balloon | Surface analysis | Highest gust | Below minimums |
 |---|---|---|---|---|---|---|---|---|---|
@@ -20,7 +20,7 @@ Updated Dec 28, 2026 at 09:48 Mountain time. Refresh this page to see new years.
 | 2015 | Done | 731 | 100% | 100% | 100% | 100% | 100% | 45 kt | 28 |
 | 2014 | Done | 731 | 100% | 100% | 94% | 100% | 100% | 54 kt | 19 |
 | 2013 | Done | 731 | 100% | 100% | 100% | 100% | 100% | 48 kt | 24 |
-| 2012 | Downloading | | | | | | | | |
-| 2011 | Waiting | | | | | | | | |
+| 2012 | Done | 731 | 100% | 99% | 97% | 100% | 100% | 57 kt | 16 |
+| 2011 | Downloading | | | | | | | | |
 
 The airport, balloon and surface analysis columns show the share of flights with data. Belen is low for 2018 because it has no reports from early November 2018 to January 11, 2019.
