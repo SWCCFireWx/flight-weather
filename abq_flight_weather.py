@@ -42,6 +42,8 @@ SKIP_FEDERAL_HOLIDAYS = True
 # Other days with no flying, such as a winter break: ("12-21", "01-02") covers every year,
 # ("2026-11-27", "2026-11-27") covers one date.
 OTHER_DAYS_OFF = []
+# An extra early morning flight is as long as the normal one and lands this long before the normal morning takeoff.
+GO_GAP_MIN = 60
 LOOKBACK_MIN = 15    # also use a report issued up to 15 min before the weather window starts
 
 MIN_CEILING_FT, MIN_VIS_SM = 1000, 3    # sample: cancel when below either one
@@ -649,6 +651,14 @@ def flights(start, end):
         d += timedelta(days=1)
 
 
+def morning_goes():
+    """Minutes after midnight for the extra early flight and the normal morning flight: [(start, end), (start, end)]."""
+    a, b = (SCHEDULE["Morning"][k][0] * 60 + SCHEDULE["Morning"][k][1] for k in ("start", "end"))
+    land = a - GO_GAP_MIN
+    first = land - (b - a)
+    return [(first, land), (a, b)] if first >= 0 else []
+
+
 def build_rows(start, end):
     years = range(start.year, end.year + 1)
     ob_years = range(start.year, end.year + 1 + (end.month == 12 and end.day == 31))
@@ -658,16 +668,22 @@ def build_rows(start, end):
     print("Surface analyses (fronts, highs, lows)"); maps = load_fronts(ob_years)
     print("Pilot reports"); pireps = load_pireps(ob_years)
     print("Severe weather warnings"); warns = load_warnings(min(START, start))
-    rows = []
-    for d, name, a, b in flights(start, end):
+    def flight(d, name, a, b):
         ua, ub = (x.astimezone(UTC).replace(tzinfo=None) for x in (a, b))
         before, after = pad(name)
         wa, wb_ = ua - timedelta(minutes=before), ub + timedelta(minutes=after)
-        w = {s: window(data[s], wa, wb_) for s in SITES}
-        rows.append({"date": d, "flight": name, "a": a, "b": b, "sites": w,
-                     "snd": nearest_sounding(sdg, ua), "pat": pattern(maps, ua + (ub - ua) / 2), "mid": ua + (ub - ua) / 2})
-        rows[-1]["tk"] = at_takeoff(data["ABQ"], ua)
-        rows[-1]["hz"] = hazards(rows[-1], warns, pireps, ua, ub, wa, wb_)
+        q = {"date": d, "flight": name, "a": a, "b": b, "mid": ua + (ub - ua) / 2, "sites": {s: window(data[s], wa, wb_) for s in SITES},
+             "snd": nearest_sounding(sdg, ua), "tk": at_takeoff(data["ABQ"], ua)}
+        q["hz"] = hazards(q, warns, pireps, ua, ub, wa, wb_)
+        return q
+    rows, goes = [], morning_goes()
+    for d, name, a, b in flights(start, end):
+        q = flight(d, name, a, b)
+        q["pat"] = pattern(maps, q["mid"])
+        if name == "Morning":       # the extra early flight and the normal one, for the lineup comparison
+            t = lambda m: datetime(d.year, d.month, d.day, m // 60, m % 60, tzinfo=TZ)
+            q["goes"] = [flight(d, name, t(x), t(y)) for x, y in goes]
+        rows.append(q)
     return rows
 
 
@@ -1255,6 +1271,13 @@ def web_bits(q, why):
                                              "Turbulence" in why, hz["ts"] == "Overhead", hz["est"].startswith("Severe"), bool(hz["dust"]))) if t)
 
 
+def go_flags(q):
+    """[has reports, criteria flags, ABQ takeoff wind, gust] for the early or the normal morning flight."""
+    seen = any(w["ceil"] is not None or w["vis"] is not None for w in q["sites"].values())
+    tk = q["tk"] or {}
+    return [int(seen), web_bits(q, minimum_reasons(q)), tk.get("wind"), tk.get("gust")]
+
+
 def write_dashboard(rows, path, note="", findings="", hosted=False, covered=None):
     """One self-contained web page. Download it and open it in any browser."""
     out = []
@@ -1283,6 +1306,8 @@ def write_dashboard(rows, path, note="", findings="", hosted=False, covered=None
             "built": f"{nice(now)} at {now:%H:%M} Mountain time", "stamp": now.isoformat(timespec="seconds"),
             "findings": findings, "hosted": hosted, "sites": list(SITES), "xlsx": OUTPUT,
             "from": min(q["date"] for q in rows).replace(day=1).isoformat(), "today": now.date().isoformat(), "to": covered.isoformat(),
+            "goes": [[q["date"].isoformat()] + [go_flags(g) for g in q["goes"]] for q in rows if q.get("goes")],
+            "gotimes": [[f"{x // 60:02d}:{x % 60:02d}" for x in g] for g in morning_goes()], "gap": GO_GAP_MIN,
             "limits": [MIN_CEILING_FT, MIN_VIS_SM], "top": PIREP_MAX_FT, "ts": COUNT_THUNDERSTORMS, "where": WHERE.index(MIN_WHERE), "turb": [RIDGE_SEV_KT, SFC_SEV_KT],
             "off": [d.isoformat() for d in (date(now.year, 1, 1) + timedelta(days=i) for i in range(366 * 5)) if d.weekday() < 5 and day_off(d)], "fri": [int(4 in SCHEDULE[f]["days"]) for f in FL], "pad": [pad(f) for f in FL], "window": window_text(),
             "start": nice(min(q["date"] for q in rows)), "end": nice(max(q["date"] for q in rows)),
@@ -1401,7 +1426,7 @@ section{background:var(--panel);border-radius:8px;padding:22px;margin-bottom:18p
 .checks{display:flex;flex-wrap:wrap;gap:6px 22px;margin:4px 0 8px}.checks label{display:flex;align-items:center;gap:8px;min-height:44px;color:var(--ink);font-size:16px}.checks input{width:20px;min-height:20px;accent-color:#b52f18}input[type=number]{width:9.5em}.big{font-size:clamp(22px,3vw,30px);line-height:1.2;font-weight:700;margin:14px 0 6px;max-width:34ch}.flat h3{font-size:16px;margin:12px 0 6px}.cols.wk{grid-template-columns:repeat(52,minmax(0,1fr));gap:1px 2px;height:150px}.cols.wk span{border:0;font-size:12px;height:20px;white-space:nowrap;overflow:visible;width:0}.cols.wk i.sel{background:var(--ink)}[hidden]{display:none!important}
 .lead h2{font-size:clamp(25px,3.4vw,36px);line-height:1.1;max-width:26ch;margin:26px 0 8px}.bar{align-items:end}.go{background:#b52f18;border-color:#b52f18;color:#fff;font-weight:700}
 textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}summary{cursor:pointer;min-height:32px}
-.grid{border-spacing:0;font-size:14px;margin:10px 0 18px}.grid th,.grid td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}.grid th{color:var(--dim);font-size:13px}.grid tr.on td{background:color-mix(in oklab,#b52f18 13%,var(--panel))}.grid input{width:6em;min-height:36px;padding:3px 8px}.grid tfoot td{border-top:2px solid var(--ink)}.grid button{min-height:32px;padding:2px 8px;font-size:14px}.sub{font-size:17px;margin:20px 0 0}
+.grid{border-spacing:0;font-size:14px;margin:10px 0 18px}.grid th,.grid td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}.grid th{color:var(--dim);font-size:13px}.grid tr.on td{background:color-mix(in oklab,#b52f18 13%,var(--panel))}.grid input{width:6em;min-height:36px;padding:3px 8px}.grid tfoot td{border-top:2px solid var(--ink)}.grid button{min-height:32px;padding:2px 8px;font-size:14px}#rtab th{white-space:normal;vertical-align:bottom}.ap{border-top:1px solid var(--line);padding:6px 0}.ap summary{font-weight:700;padding:6px 0}.ap summary span{font-weight:400;color:var(--dim)}.sub{font-size:17px;margin:20px 0 0}
 @media(max-width:820px){.two{grid-template-columns:minmax(0,1fr)}section{padding:16px}.cols{gap:2px 3px}.row{grid-template-columns:8em minmax(0,1fr) 5.5em}}
 </style></head><body>
 <header><p id="note" class="note" hidden></p><h1>ABQ flight weather</h1><p class="dim" id="when"></p>
@@ -1419,6 +1444,7 @@ textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid va
 <div class="scroll"><table class="grid" id="mt"></table></div>
 <h3 class="sub">Every week of the year</h3><p class="dim">All years together. Hover or tap a bar for the count.</p><div class="cols wk" id="pweeks"></div>
 <div class="bar"><button id="mx">Download these percentages in Excel</button></div></section>
+<section id="rec"><h2>Best recommendation from the data</h2><p class="big" id="rout" role="status"></p><p id="rmore"></p><div class="scroll"><table class="grid" id="rtab"></table></div><p class="dim" id="rnote"></p></section>
 <section><h2>Pick a start date and length</h2><p class="dim">The same dates in past years, for the days and flight times chosen in the section above.</p>
 <div class="bar"><label>Start date<input type="date" id="ps"></label><label>Weeks<input type="number" id="pw" min="1" max="26" value="4"></label></div>
 <p class="big" id="vout" role="status"></p><p id="vmore"></p>
@@ -1426,6 +1452,11 @@ textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid va
 <section><h2>Plan by month</h2><p class="dim">Uses the days and flight times chosen under "Flights that may have been cancelled". Change any month's goal in the table.</p>
 <div class="bar"><label>Year<select id="my"></select></label><label>Flights needed each month<input type="number" id="mg" min="0" max="5000" value="40"></label><label>Aircraft per flight time<input type="number" id="pa" min="1" max="20" value="1"></label><button id="px">Download plan in Excel</button></div>
 <p class="big" id="mout" role="status"></p><p id="mnote"></p><div class="scroll"><table class="grid" id="pt"></table></div><p class="dim">"Should get done" would have held up in at least 8 of every 10 past years. Federal holidays are left out.</p></section>
+<section><h2>Would an extra flight line help?</h2><p class="dim">Pick dates and how many flights to put on each day. This compares it with the usual one morning, one afternoon and one night flight, using past weather on the same dates.</p>
+<div class="bar"><label>From<input type="date" id="xf"></label><label>To<input type="date" id="xt"></label>
+<label>Morning flights a day<input type="number" id="x0" min="0" max="2" value="2"></label><label>Afternoon flights a day<input type="number" id="x1" min="0" max="10" value="1"></label><label>Night flights a day<input type="number" id="x2" min="0" max="10" value="1"></label></div>
+<p class="big" id="xout" role="status"></p><p id="xmore"></p><div class="scroll"><table class="grid" id="xtab"></table></div>
+<p class="dim" id="goes"></p></section>
 <section><h2>Look up days</h2><p class="dim">Pick one day to see everything about it, or a range to compare flights.</p>
 <div class="bar"><label>From<input type="date" id="from"></label><label>To<input type="date" id="to"></label><label>Flights<select id="dflt"><option value="-1">All flights</option></select></label><button id="prev">Previous day</button><button id="next">Next day</button></div>
 <details id="listbox"><summary>Use a list of dates instead</summary><label for="list">Paste dates, such as 12/14/2015 or 2015-12-14, one per line or separated by commas</label><textarea id="list" rows="4"></textarea><div class="bar"><button id="uselist">Show these dates</button><button id="clearlist">Clear list</button></div></details>
@@ -1445,10 +1476,12 @@ const esc=s=>String(s??"").replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
 // row: date,flight,takeoff,below,ceil,vis,wind,gust,category,pattern,detail,codes,freezing,why,turbulence,severe,ts,chart
 const R=D.rows,by=new Map();for(const r of R){if(!by.has(r[0]))by.set(r[0],[]);by.get(r[0]).push(r)}
 const days=[...by.keys()].sort(),years=[...new Set(days.map(d=>+d.slice(0,4)))].sort((a,b)=>b-a);
-const N0=R.map(r=>r[3]<0),ON=id=>$(id).checked,LIM=id=>$(id).value===""?null:+$(id).value;
+const GO=new Map,N0=R.map(r=>r[3]<0),ON=id=>$(id).checked,LIM=id=>$(id).value===""?null:+$(id).value;
 function judge(){const w=+$("swhere").value,wl=LIM("swind"),gl=LIM("sgust"),ts=ON("sts"),es=ON("sest"),du=ON("sdust");
- R.forEach((r,i)=>{const b=r[28],k=r[29],y=[];if(b&1<<w)y.push("Ceiling/visibility");if(b&8)y.push("Icing");if(b&16)y.push("Severe weather");if(b&32||es&&b&128)y.push("Turbulence");if(ts&&b&64)y.push("Thunderstorm");if(du&&b&256)y.push("Blowing dust");
-  if(k&&(wl!=null&&k[2]>wl||gl!=null&&Math.max(k[3]??0,k[2]??0)>gl))y.push("ABQ takeoff wind");r[13]=y.join(", ");r[3]=y.length?1:N0[i]?-1:0});
+ const why=(b,wd,gs)=>{const y=[];if(b&1<<w)y.push("Ceiling/visibility");if(b&8)y.push("Icing");if(b&16)y.push("Severe weather");if(b&32||es&&b&128)y.push("Turbulence");if(ts&&b&64)y.push("Thunderstorm");if(du&&b&256)y.push("Blowing dust");
+  if(wl!=null&&wd!=null&&wd>wl||gl!=null&&(wd!=null||gs!=null)&&Math.max(gs??0,wd??0)>gl)y.push("ABQ takeoff wind");return y};
+ R.forEach((r,i)=>{const k=r[29],y=why(r[28],k?.[2],k?.[3]);r[13]=y.join(", ");r[3]=y.length?1:N0[i]?-1:0});
+ for(const[d,...g]of D.goes)GO.set(d,g.map(x=>why(x[1],x[2],x[3]).length?1:x[0]?0:-1));
  const x=[ts&&"a thunderstorm overhead at an airport",es&&"estimated severe turbulence",du&&"blowing dust",wl!=null&&`ABQ takeoff wind above ${wl} kt`,gl!=null&&`ABQ takeoff gust above ${gl} kt`].filter(Boolean);
  D.mins=`a ceiling below ${D.limits[0]} ft or visibility below ${D.limits[1]} miles (${["any of the three airports","ABQ, whole flight","ABQ at takeoff"][w]}), icing to the ground, severe weather, or severe turbulence reported`+(x.length?", plus "+x.join(", "):"");$("mins").textContent=D.mins;$("win").textContent=D.window}
 const T=[["Below minimums","below minimums",r=>r[3]],["Gusts above 35 kt","with gusts above 35 kt",r=>r[7]>35?1:0],["Ceiling below 1,000 ft or visibility below 3 miles","with low ceilings or visibility",r=>/IFR/.test(r[8])&&r[8]!="MVFR"?1:0],["Thunderstorm overhead or nearby","with a thunderstorm overhead or nearby",r=>r[16]?1:0],["Thunderstorm overhead","with a thunderstorm overhead",r=>r[16]>1?1:0],["Blowing dust, reported or likely","with blowing dust",r=>r[31]?1:0],["Severe turbulence possible (estimate)","windy enough for severe turbulence",r=>/^Sev/.test(r[30])?1:0]];
@@ -1483,9 +1516,10 @@ let list=null,from=lastDay,to=lastDay,turn=0;const cache={};
 const month=k=>cache[k]??=(window.lockedGet?window.lockedGet("reports/"+k+".json"):fetch("reports/"+k+".json")).then(r=>{if(!r.ok)throw 0;return r.json()}).catch(()=>{delete cache[k];return null});
 const span=()=>{if(list)return list;const o=[];for(let d=from;d<=to;d=shift(d,1))o.push(d);return o};
 const picked=()=>{const f=+$("dflt").value;return span().flatMap(d=>by.get(d)||[]).filter(r=>f<0||r[1]==f)};
-const HR=["Time","Airport","Wind from","Wind","Gust","Visibility","Ceiling","Sky","Weather","Temp","Dewpoint","Altimeter"];
+const HR=["Time","Wind from","Wind","Gust","Visibility","Ceiling","Sky","Weather","Temp","Dewpoint","Altimeter"];
 const mins=t=>+t.slice(0,2)*60+ +t.slice(3),clock=m=>String(Math.floor(m/60)).padStart(2,"0")+":"+String(m%60).padStart(2,"0");
 const wd=x=>x[3]==null?"":String(x[3]).padStart(3,"0")+"\u00b0";
+const openAp=new Set;
 async function show(){
  const me=++turn,ds=span(),L=picked(),one=ds.length==1;$("from").value=list?"":from;$("to").value=list?"":to;$("msg").textContent="";
  $("prev").disabled=!!list||from<=first;$("next").disabled=!!list||to>=lastDay;
@@ -1502,7 +1536,10 @@ async function show(){
  $("day").innerHTML=top+'<p class="dim">Loading airport reports...</p>';
  const m=await month(ds[0].slice(0,7));if(me!=turn)return;
  const H=(m||[]).filter(x=>x[0]==+ds[0].slice(8));
- $("day").innerHTML=top+(H.length?`<h3 class="sub">Every airport report that day</h3><p class="dim">Local time. Shaded rows fall in a flight's weather window.</p><div class="scroll"><table class="grid"><thead><tr>${HR.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${H.map(x=>`<tr class="${L.some(r=>mins(x[1])>=mins(r[2])-D.pad[r[1]][0]&&mins(x[1])<=mins(r[18])+D.pad[r[1]][1])?"on":""}"><td>${x[1]}</td><td>${esc(D.sites[x[2]])}</td><td>${wd(x)}</td><td>${kt(x[4])}</td><td>${kt(x[5])}</td><td>${x[6]==null?"":x[6]+" SM"}</td><td>${ce(x[7])}</td><td>${esc(x[8])}</td><td>${esc(x[9])}</td><td>${x[10]==null?"":x[10]+"\u00b0F"}</td><td>${x[11]==null?"":x[11]+"\u00b0F"}</td><td>${x[12]==null?"":x[12].toFixed(2)}</td></tr>`).join("")}</tbody></table></div>`:`<p class="dim">${m?"No airport reports on this day.":"The airport reports did not load. Refresh the page to try again."}</p>`);
+ const inW=x=>L.some(r=>mins(x[1])>=mins(r[2])-D.pad[r[1]][0]&&mins(x[1])<=mins(r[18])+D.pad[r[1]][1]);
+ $("day").innerHTML=top+(H.length?`<h3 class="sub">Every airport report that day</h3><p class="dim">Click an airport to open it. Local time. Shaded rows fall in a flight's weather window.</p>`+D.sites.map((n,k)=>{const Q=H.filter(x=>x[2]==k);
+  return Q.length?`<details class="ap" data-k="${k}"${openAp.has(k)?" open":""}><summary>${esc(n)} <span>${Q.length} report${Q.length==1?"":"s"}</span></summary><div class="scroll"><table class="grid"><thead><tr>${HR.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${Q.map(x=>`<tr class="${inW(x)?"on":""}"><td>${x[1]}</td><td>${wd(x)}</td><td>${kt(x[4])}</td><td>${kt(x[5])}</td><td>${x[6]==null?"":x[6]+" SM"}</td><td>${ce(x[7])}</td><td>${esc(x[8])}</td><td>${esc(x[9])}</td><td>${x[10]==null?"":x[10]+"\u00b0F"}</td><td>${x[11]==null?"":x[11]+"\u00b0F"}</td><td>${x[12]==null?"":x[12].toFixed(2)}</td></tr>`).join("")}</tbody></table></div></details>`:`<p class="ap"><b>${esc(n)}</b> <span class="dim">No reports on this day</span></p>`}).join(""):`<p class="dim">${m?"No airport reports on this day.":"The airport reports did not load. Refresh the page to try again."}</p>`);
+ for(const e of $("day").querySelectorAll("details.ap"))e.ontoggle=()=>openAp[e.open?"add":"delete"](+e.dataset.k);
 }
 // ---- Excel writer (no outside library): sheets = [{name,widths,rows}], first row is the header
 const X=v=>String(v).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
@@ -1672,6 +1709,49 @@ $("px").onclick=async()=>{if(!planRows.length)return;const y=$("my").value,r2=v=
  const S=[{name:"Monthly plan",widths:[12,12,12,12,10,12,14,18],rows:[["Month","Flights needed","Flights to schedule","Should get done","Short by","Room for","Usual weather loss (%)","Worst year loss (%)"],...planRows.map(r=>[LONG[r.m],r.g,nd2(r),dn(r),r.g-dn(r),r.sl,r2(r.avg),r2(r.wst)]),["Year",T(r=>r.g),T(nd2),T(dn),T(r=>r.g-dn(r)),T(r=>r.sl)]]},
  {name:"Notes",widths:[24,110],rows:[["Item","Detail"],["Year planned",y],["Flights",`${fl}, ${$("pd").value=="4"?"Monday to Thursday":"Monday to Friday"}, ${$("pa").value} aircraft per flight time`],["Flights to schedule","Enough to finish the flights needed in at least 8 of every 10 past years, or every open flight time if there is not enough room"],["Should get done","Held up in at least 8 of every 10 past years"],["Lost to weather",D.mins],["Left out","Federal holidays. Maintenance and crew limits are not counted."],["Past data",`${D.start} to ${D.end}`]]}];
  const a=document.createElement("a");a.href=URL.createObjectURL(await book(S));a.download=`ABQ_flight_plan_${y}.xlsx`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3e4)};
+// ---- would an extra flight line help?
+{const y=+D.today.slice(0,4)+(D.today.slice(5)>"09-15"?1:0);$("xf").value=y+"-07-01";$("xt").value=y+"-09-15"}
+const two=D.gotimes.length==2;
+$("goes").textContent=(two?`With 2 morning flights, the extra one flies early, ${D.gotimes[0].join(" to ")}, and lands ${D.gap} minutes before the normal ${D.gotimes[1][0]} takeoff. Each is judged on the weather during its own time. `:"")+"Extra afternoon or night flights are more aircraft at the same time, so weather usually cancels them together. Night flights are Monday to Thursday. Federal holidays are left out. Crews, maintenance and turnaround time are not counted.";
+if(!two)$("x0").max=1;
+// one time of day on one past day: [cancelled, judged]
+function dayLine(d,k,n){if(k==0&&n==2){const g=GO.get(d);return g?g.reduce((a,v)=>v<0?a:[a[0]+v,a[1]+1],[0,0]):[0,0]}
+ const r=(by.get(d)||[]).find(x=>x[1]==k);return r&&r[3]>=0?[n*r[3],n]:[0,0]}
+function lineup(){
+ const a=$("xf").value,b=$("xt").value,L=[0,1,2].map(k=>{const v=$("x"+k),n=Math.round(+v.value);return v.value!==""&&n>=0&&n<=+v.max?n:-1}),one=[1,1,1];
+ $("xmore").textContent=$("xtab").innerHTML="";
+ if(!a||!b||a>b||shift(a,365)<b){$("xout").textContent="Pick a From date and a later To date, up to a year apart.";return}
+ if(L.includes(-1)){$("xout").textContent=`Enter 0 to ${$("x0").max} morning flights and 0 to 10 afternoon or night flights.`;return}
+ const sp=b.slice(0,4)-a.slice(0,4),t={},put=(k,n)=>t[k+"|"+n]??=[0,0];let yrs=0;
+ const fix=(y,d)=>y+"-"+(d.slice(5)=="02-29"?"02-28":d.slice(5));
+ for(let y=+D.from.slice(0,4);y<=+D.to.slice(0,4);y++){let d=fix(y,a);const e=fix(y+sp,b);if(d<D.from||e>D.to)continue;yrs++;
+  for(;d<=e;d=shift(d,1))if(by.has(d)&&nd(d))for(const Q of[one,L])if(Q==one||String(L)!=String(one))Q.forEach((n,k)=>{if(n&&!(Q==L&&n==1)){const v=dayLine(d,k,n),s=put(k,n);s[0]+=v[0];s[1]+=v[1]}})}
+ const loss=(k,n)=>n?rate(t[k+"|"+n]||[0,0]):null,dayN=[0,0,0];
+ for(let d=a;d<=b;d=shift(d,1))if(nd(d))D.flights.forEach((_,k)=>{if(!(D.fri[k]==0&&dow(d)=="Fri"))dayN[k]++});
+ if(!yrs||!dayN.some(Boolean)){$("xout").textContent="There are no past flights to compare on those dates.";return}
+ const plan=Q=>Q.map((n,k)=>{const f=n*dayN[k],p=loss(k,n)||0;return{f,p:n?p:null,done:f*(1-p)}}),A=plan(one),B=plan(L),S=(Q,x)=>Q.reduce((v,r)=>v+r[x],0),R0=Math.round;
+ const fa=S(A,"f"),fb=S(B,"f"),da=R0(S(A,"done")),dbn=R0(S(B,"done")),df=dbn-da,md=d=>LONG[+d.slice(5,7)-1]+" "+ +d.slice(8);
+ $("xout").textContent=String(L)==String(one)?"This is the usual lineup. Change a number to compare.":df==0?`About the same number of flights would get done from ${md(a)} to ${md(b)}`:`About ${Math.abs(df).toLocaleString()} ${df>0?"more":"fewer"} flights would get done from ${md(a)} to ${md(b)}`;
+ const f=(k,Q)=>Q[k].p==null?"none":pc(Q[k].p);
+ $("xmore").textContent=`Based on ${yrs} past years.`+(L[0]==2?` On these dates, weather may have cancelled ${f(0,B)} of the two morning flights and ${f(1,A)} of the afternoon flights.`:"");
+ const c=(n,p,g)=>n?`${n} a day, ${pc(p)} cancelled`:"None";
+ $("xtab").innerHTML=`<thead><tr><th></th><th>Usual lineup</th><th>Your lineup</th></tr></thead><tbody>${D.flights.map((x,k)=>`<tr><td>${esc(x)}</td><td>${c(1,A[k].p)}</td><td>${c(L[k],B[k].p)}</td></tr>`).join("")}<tr><td>Flights scheduled</td><td>${fa.toLocaleString()}</td><td>${fb.toLocaleString()}</td></tr><tr><td>May be cancelled by weather</td><td>${(fa-da).toLocaleString()} (${pc(fa?(fa-S(A,"done"))/fa:0)})</td><td>${(fb-dbn).toLocaleString()} (${pc(fb?(fb-S(B,"done"))/fb:0)})</td></tr><tr><td><b>Likely to get done</b></td><td><b>${da.toLocaleString()}</b></td><td><b>${dbn.toLocaleString()}</b></td></tr></tbody>`;
+}
+for(const id of["xf","xt","x0","x1","x2"])$(id).onchange=lineup;
+// ---- best recommendation: is an early morning flight better than the afternoon flight?
+const words=a=>a.length<2?a.join(""):a.slice(0,-1).join(", ")+" and "+a[a.length-1];
+function recommend(){
+ const M=LONG.map(()=>({t:D.flights.map(()=>[0,0]),two:[0,0],y:{}})),add=(a,v)=>{a[0]+=v[0];a[1]+=v[1]};
+ for(const d of days){if(!nd(d)||d.slice(0,7)>=D.to.slice(0,7))continue;const m=M[+d.slice(5,7)-1],v=D.flights.map((_,k)=>dayLine(d,k,1));v.forEach((x,k)=>add(m.t[k],x));
+  if(!two)continue;const e=GO.get(d)?.[0]??-1;if(e<0)continue;add(m.two,[e,1]);if(v[1][1])m.y[d.slice(0,4)]=(m.y[d.slice(0,4)]||0)+v[1][0]-e}
+ const R=M.map((m,i)=>{const Y=Object.values(m.y),gain=Y.length?Y.reduce((a,b)=>a+b,0)/Y.length:0,won=Y.filter(x=>x>0).length,p=m.t.map(rate),ok=p.filter(x=>x!=null),lo=Math.min(...ok),b=D.flights.filter((_,k)=>p[k]!=null&&p[k]<=lo+.01+1e-9);
+  return{i,p,two:rate(m.two),gain,won,n:Y.length,mv:Y.length>=5&&gain>=1-1e-9&&won>=Y.length*2/3-1e-9,best:!ok.length?"No data":b.length==ok.length?"Any, about the same":words(b.map((x,j)=>j?x.toLowerCase():x))}});
+ const mv=R.filter(r=>r.mv),yr=D.flights.map((f,k)=>[f,rate(M.reduce((a,m)=>[a[0]+m.t[k][0],a[1]+m.t[k][1]],[0,0]))]).filter(x=>x[1]!=null).sort((a,b)=>a[1]-b[1]),n1=x=>(x>0?"+":"")+(Math.round(x*10)/10||0).toFixed(1);
+ $("rout").textContent=mv.length==12?"Fly an early morning flight instead of the afternoon flight all year.":mv.length?`In ${words(mv.map(r=>LONG[r.i]))}, fly an early morning flight instead of the afternoon flight. Keep the usual lineup the rest of the year.`:"Keep the usual lineup all year.";
+ $("rmore").textContent=(mv.length?`That is the same number of flights a day, and weather would have cancelled about ${Math.round(mv.reduce((a,r)=>a+r.gain,0))} fewer a year.`:two?"No month would reliably save a flight by trading the afternoon flight for an early morning flight.":"")+(yr.length?` Over the whole year, weather may have cancelled ${words(yr.map(([f,p])=>`${pc(p)} of ${f.toLowerCase()} flights`))}.`:"");
+ $("rtab").innerHTML=`<thead><tr>${["Month","Recommendation","Best time for must-fly flights",...(two?["Early morning cancelled"]:[]),...D.flights.map(f=>f+" cancelled"),...(two?["Flights saved by trading","Years it helped"]:[])].map(h=>`<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${R.map(r=>`<tr class="${r.mv?"on":""}"><td>${LONG[r.i]}</td><td>${r.mv?"<b>Early morning, no afternoon</b>":"Usual lineup"}</td><td>${esc(r.best)}</td>${two?`<td>${pc(r.two)}</td>`:""}${r.p.map(p=>`<td>${pc(p)}</td>`).join("")}${two?`<td>${r.n?n1(r.gain):""}</td><td>${r.won} of ${r.n}</td>`:""}</tr>`).join("")}</tbody>`;
+ $("rnote").textContent=(two?`The early morning flight is ${D.gotimes[0].join(" to ")}, before the normal ${D.gotimes[1].join(" to ")} flight. A month is recommended for the trade only if it would have saved at least 1 flight a month on average and helped in at least 2 of every 3 past years. `:"")+"This changes with the weather criteria and days you choose. It looks only at past weather, not crews, maintenance or training needs, and is not a forecast.";
+}
 // ---- streaks: a bad day has at least one flight that may have been cancelled
 function streaks(){
  const B=new Map;for(const d of days){const v=by.get(d).filter(r=>r[3]>=0);if(v.length)B.set(d,v.some(r=>r[3]==1))}
@@ -1688,9 +1768,9 @@ function streaks(){
 }
 if(window.lockedGet)addEventListener("pageshow",e=>{if(e.persisted)location.reload()});
 $("sts").checked=D.ts;$("swhere").value=D.where;
-const all=()=>{judge();draw();show();share();period();monthly();streaks()};
+const all=()=>{judge();draw();show();share();period();monthly();recommend();lineup();streaks()};
 for(const id of["swhere","swind","sgust","sts","sest","sdust"])$(id).onchange=all;
-for(const id of["per","cf","ct","pd",...D.flights.map((_,i)=>"pf"+i)])$(id).onchange=()=>{share();period();monthly()};
+for(const id of["per","cf","ct","pd",...D.flights.map((_,i)=>"pf"+i)])$(id).onchange=()=>{share();period();monthly();recommend();lineup()};
 for(const id of["ps","pw"])$(id).onchange=period;
 $("pa").onchange=()=>monthly();
 all();
