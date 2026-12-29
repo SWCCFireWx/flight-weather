@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ABQ-area helicopter flight weather history -> Excel
+ABQ-area flight weather history
 
 Downloads archived airport reports (ABQ, Double Eagle, Belen) and Albuquerque
 weather-balloon soundings from the Iowa Environmental Mesonet, finds the worst
@@ -29,12 +29,14 @@ DASHBOARD = "dashboard.html"
 SITE = Path("site")          # only used when PUBLISH_SITE is yes
 CACHE = Path("data")
 
+# Flight times and minimums below are SAMPLES. The real ones come from the FLIGHT_SETTINGS
+# secret on GitHub, so they never appear in this public file. See the README.
 # Weekday numbers: Monday=0 ... Friday=4
 # "before" and "after" are extra minutes of weather to check around a flight (0 if left out).
 SCHEDULE = {
-    "Morning":   {"days": [0, 1, 2, 3, 4], "start": (10, 0), "end": (12, 30), "before": 60, "after": 30},
-    "Afternoon": {"days": [0, 1, 2, 3, 4], "start": (14, 0), "end": (16, 30)},
-    "Night":     {"days": [0, 1, 2, 3], "minutes_after_sunset": 30, "hours": 2.5},
+    "Morning":   {"days": [0, 1, 2, 3, 4], "start": (9, 0), "end": (11, 0), "before": 0, "after": 0},
+    "Afternoon": {"days": [0, 1, 2, 3, 4], "start": (13, 0), "end": (15, 0), "before": 0, "after": 0},
+    "Night":     {"days": [0, 1, 2, 3], "minutes_after_sunset": 60, "hours": 2, "before": 0, "after": 0},
 }
 SKIP_FEDERAL_HOLIDAYS = True
 # Other days with no flying, such as a winter break: ("12-21", "01-02") covers every year,
@@ -42,14 +44,13 @@ SKIP_FEDERAL_HOLIDAYS = True
 OTHER_DAYS_OFF = []
 LOOKBACK_MIN = 15    # also use a report issued up to 15 min before the weather window starts
 
-# The unit's weather minimums. These are starting values for the Minimums tab.
-MIN_CEILING_FT, MIN_VIS_SM = 500, 2     # cancel when below either one
+MIN_CEILING_FT, MIN_VIS_SM = 1000, 3    # sample: cancel when below either one
 MIN_WHERE = "ABQ at takeoff"            # or "ABQ only" (whole flight) or "Any airport"
 MIN_SITES = 1                           # airports that must be below them
 COUNT_THUNDERSTORMS = True              # overhead only (METAR code TS); nearby storms (VCTS) are shown, not counted
 SEVERE_GUST_KT = 50                     # counted as severe weather
 PIREP_DEGREES = 0.75                    # pilot reports within about 45 nm of ABQ
-PIREP_MAX_FT = 10000                    # ignore pilot reports above the height they fly (ft MSL)
+PIREP_MAX_FT = 18000                    # sample: ignore pilot reports above this height (ft MSL)
 
 # Turbulence estimate, from National Weather Service training rules of thumb:
 # mountain-top wind 25-50 kt = moderate, above 50 = severe; surface wind above 30 = moderate, above 45 = severe.
@@ -591,6 +592,44 @@ def window_text():
     return f"Reports from takeoff through landing, plus any issued up to {LOOKBACK_MIN} minutes before that window." + (" " + " ".join(extra) if extra else "")
 
 
+def schedule_text():
+    t = lambda x: f"{x[0]:02d}{x[1]:02d}"
+    n = SCHEDULE["Night"]
+    return (", ".join(f"{k} {t(SCHEDULE[k]['start'])}-{t(SCHEDULE[k]['end'])}" for k in ("Morning", "Afternoon")) + ", Monday to Friday. Night Monday to Thursday, "
+            f"taking off at the first :00 or :30 that is at least {n['minutes_after_sunset']} minutes after sunset, for {n['hours']:g} hours. Local time. "
+            "Federal holidays are left out. These are scheduled windows, so some, such as Fridays, may never have been planned.")
+
+
+def apply_settings(text):
+    """Read the FLIGHT_SETTINGS secret: one "name = value" per line."""
+    global MIN_CEILING_FT, MIN_VIS_SM, PIREP_MAX_FT
+    got = {}
+    for line in text.splitlines():
+        line = line.split("#")[0].strip()
+        if line:
+            k, eq, v = line.partition("=")
+            got[re.sub(r"[ _]+", " ", k.strip().lower())] = v.strip()
+    def read(name, pattern, make):
+        m = re.fullmatch(pattern, got.pop(name, ""))
+        if not m:
+            sys.exit(f'FLIGHT_SETTINGS: the line "{name}" is missing or not written like the example in the README. Nothing was published.')
+        return make(*m.groups())
+    clock, n = r"(\d{1,2}):(\d\d)", r"(\d+(?:\.\d+)?)"
+    for f in ("Morning", "Afternoon"):
+        a = read(f.lower(), rf"{clock}\s*(?:-|to)\s*{clock}", lambda *x: [int(v) for v in x])
+        if a[0] > 23 or a[2] > 23 or a[1] > 59 or a[3] > 59 or a[:2] >= a[2:]:
+            sys.exit(f'FLIGHT_SETTINGS: the "{f.lower()}" times do not make sense. Nothing was published.')
+        SCHEDULE[f].update(start=tuple(a[:2]), end=tuple(a[2:]))
+    SCHEDULE["Night"].update(minutes_after_sunset=read("night minutes after sunset", r"(\d+)", int), hours=read("night hours", n, float))
+    for f in FL:
+        b, c = read(f"{f.lower()} extra minutes", r"(\d+)\s*,\s*(\d+)", lambda x, y: (int(x), int(y)))
+        SCHEDULE[f].update(before=b, after=c)
+    MIN_CEILING_FT, MIN_VIS_SM = read("ceiling", r"(\d+)", int), read("visibility", n, lambda v: int(float(v)) if float(v).is_integer() else float(v))
+    PIREP_MAX_FT = read("highest altitude", r"(\d+)", int)
+    if got:
+        sys.exit(f"FLIGHT_SETTINGS: did not recognize {len(got)} line(s). Compare it with the example in the README. Nothing was published.")
+
+
 def flights(start, end):
     d = start
     while d <= end:
@@ -717,7 +756,7 @@ def suggest_cutoffs(rows):
 def hazard_patterns(rows):
     """When and under which weather pattern each hazard is most common."""
     ok = [q for q in rows if q["worst"]["cat"]]
-    tests = [("Below the unit's minimums", None), ("Gusts above 35 kt", lambda w: w["gust"] is not None and w["gust"] > 35),
+    tests = [("Below minimums", None), ("Gusts above 35 kt", lambda w: w["gust"] is not None and w["gust"] > 35),
              ("Ceiling below 1,000 ft or visibility below 3 SM", lambda w: w["cat"] in ("IFR", "LIFR")),
              ("Ceiling 3,000 ft or lower, or visibility 5 SM or less", lambda w: w["cat"] != "VFR"),
              ("Thunderstorm reported", lambda w: "TS" in w["wx"]),
@@ -807,7 +846,7 @@ def write_findings(rows, path, start, end):
     if sug:
         L_ += ["| Flights | Measure | Suggested cutoff | Weather cancels caught | Flown flights wrongly flagged | Fit |", "|---|---|---|---|---|---|"]
         L_ += [f"| {x['when']} | {x['name']} | {x['text']} | {x['hit']:.0%} of {x['n']} | {x['fa']:.0%} of {x['m']} | {x['fit']} |" for x in sug]
-        L_ += ["", "Each measure is judged by itself. These describe past decisions. They are not a replacement for the unit's published minimums."]
+        L_ += ["", "Each measure is judged by itself. These describe past decisions. They are not a replacement for published minimums."]
     else:
         L_ += [f"Not available yet. This needs at least {MIN_EACH} weather cancels and {MIN_EACH} flown flights, for day or night, in `{OUTCOME_FILE}`. "
                f"Flown flights and weather cancels entered so far: {n:,}."]
@@ -830,7 +869,7 @@ WHERE = ["Any airport", "ABQ only", "ABQ at takeoff"]
 
 
 def minimum_reasons(row):
-    """Which of the unit's minimums a flight broke, at the starting settings."""
+    """Which minimums a flight broke, at the starting settings."""
     hz = row["hz"]
     return [n for n, t in (("Ceiling/visibility", low_places(row)[WHERE.index(MIN_WHERE)]), ("Icing", hz["ice"]), ("Severe weather", bool(hz["sev"])),
                            ("Turbulence", hz["tb"].startswith(("Severe", "Extreme"))), ("Thunderstorm", COUNT_THUNDERSTORMS and hz["ts"] == "Overhead")) if t]
@@ -842,13 +881,13 @@ def write_progress(years, done, working, start, end, finished=False):
     bar = "#" * round(20 * n / len(years)) + "-" * (20 - round(20 * n / len(years)))
     L_ = ["# Backfill progress", "", f"`[{bar}]` **{n} of {len(years)} years**", "",
           f"Updated {datetime.now(TZ):%b %d, %Y at %H:%M} Mountain time. "
-          + ("Finished. The workbook covers " + f"{start} to {end}." if finished else "Refresh this page to see new years."), "",
-          "| Year | Status | Flights | ABQ | Double Eagle | Belen | Balloon | Surface analysis | Highest gust | Below minimums |",
-          "|---|---|---|---|---|---|---|---|---|---|"]
+          + ("Finished. The weather covers " + f"{start} to {end}." if finished else "Refresh this page to see new years."), "",
+          "| Year | Status | ABQ | Double Eagle | Belen | Balloon | Surface analysis |",
+          "|---|---|---|---|---|---|---|"]
     for y in years:
         d = done.get(y)
-        L_.append(f"| {y} | Done | {d['n']:,} | " + " | ".join(f"{v:.0%}" for v in d["cover"]) + f" | {d['gust']} | {d['low']} |" if d
-                  else f"| {y} | {'Downloading' if y == working else 'Waiting'} | | | | | | | | |")
+        L_.append(f"| {y} | Done | " + " | ".join(f"{v:.0%}" for v in d["cover"]) + " |" if d
+                  else f"| {y} | {'Downloading' if y == working else 'Waiting'} | | | | | |")
     L_ += ["", "The airport, balloon and surface analysis columns show the share of flights with data. Belen is low for 2018 because it has no reports from early November 2018 to January 11, 2019."]
     if problems:
         L_ += ["", "## Downloads that failed", "", "Run the workflow again to retry these.", ""] + [f"- {p}" for p in problems]
@@ -858,7 +897,7 @@ def write_progress(years, done, working, start, end, finished=False):
 def publish(message):
     """Commit and push what has arrived so far. A failed push never stops the backfill."""
     git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True)
-    git("add", PROGRESS, *([DASHBOARD] if Path(DASHBOARD).exists() else []), *([str(CACHE)] if CACHE.exists() else []))
+    git("add", PROGRESS, *([str(CACHE)] if CACHE.exists() else []))
     if git("diff", "--cached", "--quiet").returncode == 0:
         return
     git("commit", "-m", message)
@@ -872,7 +911,7 @@ def publish(message):
     print("  could not save to GitHub yet, will try again after the next year:", r.stderr.strip()[-200:], flush=True)
 
 
-def backfill(start, end, push):
+def backfill(start, end, push, locked=False):
     years, done = list(range(end.year, start.year - 1, -1)), {}
     so_far = []
     for y in years:
@@ -884,13 +923,14 @@ def backfill(start, end, push):
         n = len(rows) or 1
         so_far += rows
         left = len(years) - len(done) - 1
-        write_dashboard(so_far, DASHBOARD, f"Backfill in progress: {len(done) + 1} of {len(years)} years are in. Numbers will change as more years arrive." if left else "")
+        if not locked:
+            write_dashboard(so_far, DASHBOARD, f"Backfill in progress: {len(done) + 1} of {len(years)} years are in. Numbers will change as more years arrive." if left else "")
         gust = max((w["gust"] for q in rows for w in q["sites"].values() if w["gust"] is not None), default=None)
         low = sum(bool(minimum_reasons(q)) for q in rows)
         done[y] = {"n": len(rows), "gust": f"{gust:.0f} kt" if gust is not None else "", "low": low,
                    "cover": [sum(q["sites"][s]["n"] > 0 for q in rows) / n for s in SITES]
                    + [sum(bool(q["snd"]) for q in rows) / n, sum(bool(q["pat"]) for q in rows) / n]}
-        print(f"  {y} done: {len(rows):,} flights, highest gust {done[y]['gust'] or 'n/a'}, {low} below minimums", flush=True)
+        print(f"  {y} done", flush=True)
     write_progress(years, done, None, start, end, finished=True)
     if push:
         publish("Backfill: all years downloaded")
@@ -1185,7 +1225,7 @@ def write_weather_workbook(rows, path, start, end):
         ("Below minimums", "Compares each flight with the Minimums tab. One bad report counts, so this can overstate real cancels. Turbulence and icing are harder to see in this data, so it can also miss some."),
         ("Severe weather", "NWS severe thunderstorm and tornado warnings whose area covered an airport during the flight, funnel cloud or tornado reports, and gusts of 50 kt or more."),
         ("Turbulence, icing reports", f"Pilot reports within about 45 nm and 1 hour of the flight, at or below {PIREP_MAX_FT:,} ft or with no altitude given, with aircraft type. The same air feels rougher in a Category I aircraft than in a heavier one. The archive is incomplete."),
-        ("Flights", "Morning 1000-1230 and afternoon 1400-1630, Monday to Friday. Night Monday to Thursday, taking off at the first :00 or :30 that is at least 30 minutes after sunset; a 2.5 hour length is assumed. Local time. Federal holidays are left out. These are scheduled windows, so some, such as Fridays, may never have been planned."),
+        ("Flights", schedule_text()),
         ("Reports used", window_text() + " The worst value counts. The dark blue columns use the worst of the three airports; the grey columns show each airport."),
         ("Flight category", "VFR, MVFR (ceiling 1,000-3,000 ft or visibility 3-5 miles), IFR (below 1,000 ft or 3 miles), LIFR (below 500 ft or 1 mile)."),
         ("Weather pattern", f"From NOAA's surface analysis nearest the middle of the flight, issued every 3 hours. The first match wins: cold front that crossed ABQ in the last 12 hours (Behind cold front); cold front within {COLD_NM} nm or other front within {FRONT_NM} nm; low within {LOW_NM} nm; surface trough within {TROUGH_NM} nm; then whichever of the nearest high or low is closer, within {HIGH_NM} nm. It is an automatic label, so check the linked chart for days that matter."),
@@ -1314,7 +1354,7 @@ def lock_site(password):
 SIGNIN = r'''<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
 <title>Sign in</title><style>:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:light-dark(#e7e4df,#171513);color:light-dark(#161412,#f3efe9);font:16px/1.5 "Helvetica Neue",Arial,sans-serif}form{background:light-dark(#fff,#22201d);padding:28px;border-radius:8px;width:min(100%,380px)}h1{font-size:26px;margin:0 0 14px}input,button{width:100%;min-height:46px;font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #8a837b;margin-top:6px}button{background:#b52f18;border-color:#b52f18;color:#fff;font-weight:700;margin-top:14px;cursor:pointer}:focus-visible{outline:3px solid #c8371e;outline-offset:2px}#msg{min-height:1.5em;margin:12px 0 0}</style></head>
-<body><form id="f"><h1>This page is locked</h1><input type="text" autocomplete="username" value="viewer" hidden><label for="pw">Password</label><input type="password" id="pw" autocomplete="current-password" required autofocus><button id="go">Open</button><p id="msg" role="status"></p></form>
+<body><form id="f"><h1>This page is locked</h1><label for="pw">Password</label><input type="password" id="pw" autocomplete="off" data-1p-ignore data-lpignore="true" required autofocus><button id="go">Open</button><p id="msg" role="status"></p></form>
 <script>{
 const salt=Uint8Array.from("__SALT__".match(/../g),h=>parseInt(h,16)),msg=document.getElementById("msg"),go=document.getElementById("go"),pw=document.getElementById("pw");
 const open=async(key,name)=>{const r=await fetch(name+".bin",{cache:"no-cache"});if(!r.ok)throw new Error("load");const b=new Uint8Array(await r.arrayBuffer());
@@ -1396,7 +1436,7 @@ textarea{width:100%;font:inherit;font-size:16px;padding:10px;border:1px solid va
 <section><h2>By weather pattern</h2><p class="dim">Share of flights under each pattern</p><div id="pats"></div></section></div>
 <section><h2>Bad-weather streaks</h2><p id="stext"></p><div class="two flat"><div><h3>What tends to follow</h3><div id="snext"></div></div><div><h3>How long streaks last</h3><div id="sruns"></div></div></div><p class="dim" id="slong"></p></section>
 <section><h2>Every month, year by year</h2><p class="dim">Darker means more flights affected. Hover or tap a cell for the count.</p><div class="scroll"><table class="heat" id="heat"></table></div></section>
-<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. <span id="win"></span> Below minimums means <span id="mins"></span>. The turbulence estimate comes from wind alone: severe is possible above <span id="trk"></span> kt near 10,000 ft or with surface gusts above <span id="tsk"></span> kt. It is not an observation. Pilot reports from above 10,000 ft are ignored; mountain-top wind near that height still counts because it stirs up the air below. Airport reports may not match conditions at remote landing sites. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
+<section><h2>How to read this</h2><p>Each flight uses the worst report from ABQ, Double Eagle and Belen during its window, so one bad report counts. <span id="win"></span> Below minimums means <span id="mins"></span>. The turbulence estimate comes from wind alone: severe is possible above <span id="trk"></span> kt near 10,000 ft or with surface gusts above <span id="tsk"></span> kt. It is not an observation. Pilot reports from above <span id="topft"></span> ft are ignored. Mountain-top wind near 10,000 ft still counts because it stirs up the air below. Airport reports may not match conditions at remote landing sites. Turbulence is undercounted because few pilots file reports, and icing is an estimate. This is weather history, not a record of actual cancellations.</p></section>
 </main><div id="tip"></div>
 <script>{
 const D=__DATA__;
@@ -1414,7 +1454,7 @@ function judge(){const w=+$("swhere").value,wl=LIM("swind"),gl=LIM("sgust"),ts=O
 const T=[["Below minimums","below minimums",r=>r[3]],["Gusts above 35 kt","with gusts above 35 kt",r=>r[7]>35?1:0],["Ceiling below 1,000 ft or visibility below 3 miles","with low ceilings or visibility",r=>/IFR/.test(r[8])&&r[8]!="MVFR"?1:0],["Thunderstorm overhead or nearby","with a thunderstorm overhead or nearby",r=>r[16]?1:0],["Thunderstorm overhead","with a thunderstorm overhead",r=>r[16]>1?1:0],["Blowing dust, reported or likely","with blowing dust",r=>r[31]?1:0],["Severe turbulence possible (estimate)","windy enough for severe turbulence",r=>/^Sev/.test(r[30])?1:0]];
 $("measure").innerHTML=T.map((t,i)=>`<option value="${i}">${t[0]}</option>`).join("");
 for(const id of["flight","dflt"])$(id).innerHTML+=D.flights.map((f,i)=>`<option value="${i}">${esc(f)}</option>`).join("");$("when").textContent=`${R.length.toLocaleString()} scheduled flights, ${D.start} to ${D.end}. Updated ${D.built}.`;
-$("trk").textContent=D.turb[0];$("tsk").textContent=D.turb[1];if(D.note){$("note").textContent=D.note;$("note").hidden=false}
+$("topft").textContent=D.top.toLocaleString();$("trk").textContent=D.turb[0];$("tsk").textContent=D.turb[1];if(D.note){$("note").textContent=D.note;$("note").hidden=false}
 const pc=v=>v==null?"":v>0&&v<.0995?(v*100).toFixed(1)+"%":Math.round(v*100)+"%";
 const rate=a=>a[1]?a[0]/a[1]:null;
 function draw(){
@@ -1646,6 +1686,7 @@ function streaks(){
  $("sruns").innerHTML=bars(H.map((h,i)=>[["1 flying day","2 in a row","3 in a row","4 or more"][i],h/tot,`${h} of ${runs.length} streaks`,h+" times"]),Math.max(.001,...H.map(h=>h/tot)));
  runs.sort((a,b)=>b.length-a.length);$("slong").textContent=runs.length?`Longest: ${runs.slice(0,3).map(r=>r.length==1?r[0]:`${r.length} flying days, ${r[0]} to ${r[r.length-1]}`).join("; ")}. Weekends do not break a streak.`:"";
 }
+if(window.lockedGet)addEventListener("pageshow",e=>{if(e.persisted)location.reload()});
 $("sts").checked=D.ts;$("swhere").value=D.where;
 const all=()=>{judge();draw();show();share();period();monthly();streaks()};
 for(const id of["swhere","swind","sgust","sts","sest","sdust"])$(id).onchange=all;
@@ -1671,30 +1712,38 @@ def main():
         sys.exit("The PUBLISH_SITE variable must be yes, locked or no.")
     if publish == "locked" and len(password) < 14:
         sys.exit("PUBLISH_SITE is locked, but the SITE_PASSWORD secret is missing or shorter than 14 characters. Nothing was published.")
+    locked, settings = publish == "locked", os.environ.get("FLIGHT_SETTINGS", "")
+    if settings.strip():
+        apply_settings(settings)
+    elif locked:
+        sys.exit("The FLIGHT_SETTINGS secret is missing. Nothing was published.")
+    else:
+        print("Using the SAMPLE flight times and minimums. Set FLIGHT_SETTINGS to use real ones.")
+    if locked and Path(OUTCOME_FILE).exists():
+        sys.exit(f"{OUTCOME_FILE} is in this public repository, where anyone can read it. Delete it, then run again. Nothing was published.")
     global refresh
     refresh = a.refresh
     if a.end < a.start:
         sys.exit("The end date is before the start date.")
     if a.backfill:
-        backfill(a.start, a.end, a.push)
+        backfill(a.start, a.end, a.push, locked)
         print("\n===== Building the workbook =====", flush=True)
     rows = build_rows(a.start, a.end)
     if not any(w["n"] for q in rows for w in q["sites"].values()):
         sys.exit("No weather reports were downloaded, so no workbook was written. Try again later.")
-    print(f"Writing {len(rows):,} flights")
+    print("Writing results")
     load_outcomes(rows)
-    write_weather_workbook(rows, a.output, a.start, a.end)
-    write_findings(rows, FINDINGS, a.start, a.end)
-    write_dashboard(rows, DASHBOARD, findings=Path(FINDINGS).read_text(encoding="utf-8"), covered=a.end)
-    if publish == "yes":
-        write_site(rows, a.start, a.end)
-    elif publish == "locked":
+    if locked:          # nothing readable is written outside the encrypted page
         write_site(rows, a.start, a.end, password)
-    if os.environ.get("GITHUB_ACTIONS"):      # the workflow's last step commits it
-        subprocess.run(["git", "add", DASHBOARD])
+    else:
+        write_weather_workbook(rows, a.output, a.start, a.end)
+        write_findings(rows, FINDINGS, a.start, a.end)
+        write_dashboard(rows, DASHBOARD, findings=Path(FINDINGS).read_text(encoding="utf-8"), covered=a.end)
+        if publish == "yes":
+            write_site(rows, a.start, a.end)
     for q in problems:
         print("WARNING, missing:", q)
-    print("Done:", a.output)
+    print("Done. The locked page is ready to publish." if locked else f"Done: {a.output}")
 
 
 if __name__ == "__main__":
