@@ -1,4 +1,4 @@
-name: Update flight weather history
+name: Update flight weather
 
 on:
   workflow_dispatch:        # the "Run workflow" button
@@ -8,8 +8,8 @@ on:
         type: choice
         default: "Update (current year only)"
         options:
-          - "Backfill (watch year by year)"
           - "Update (current year only)"
+          - "Backfill (watch year by year)"
       start_year:
         description: "First year of history"
         type: string
@@ -18,14 +18,13 @@ on:
         description: "Download saved years again"
         type: boolean
         default: false
-  push:
-    paths: ["outcomes.xlsx"]  # runs by itself when outcomes are uploaded
   schedule:
     - cron: "17 13 * * 6"   # every Saturday, 13:17 UTC
 
 permissions:
   contents: write
 
+# Needs two repository secrets: SITE_PASSWORD and FLIGHT_SETTINGS. See the README.
 concurrency:
   group: update-flight-weather
 
@@ -40,13 +39,15 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: pip install xlsxwriter openpyxl tzdata
-      - name: Download weather and build the workbook
+      - run: pip install xlsxwriter openpyxl tzdata cryptography
+      - name: Download weather and build the page
         env:
           MODE: ${{ inputs.mode }}
           START_YEAR: ${{ inputs.start_year || '2011' }}
           REDOWNLOAD: ${{ inputs.redownload }}
-          PUBLISH_SITE: ${{ vars.PUBLISH_SITE }}
+          PUBLISH_SITE: locked      # everything published is encrypted
+          SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
+          FLIGHT_SETTINGS: ${{ secrets.FLIGHT_SETTINGS }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -54,26 +55,22 @@ jobs:
           case "$MODE" in Backfill*) args+=(--backfill --push) ;; esac
           if [ "$REDOWNLOAD" = "true" ]; then args+=(--refresh); fi
           python -u abq_flight_weather.py "${args[@]}"
-      - name: Save the workbook and downloaded data
+      - name: Save the downloaded weather
         if: always()
         run: |
-          for f in data ABQ_flight_weather_history.xlsx FINDINGS.md PROGRESS.md; do
+          for f in data PROGRESS.md; do
             if [ -e "$f" ]; then git add "$f"; fi
           done
-          git diff --cached --quiet || git commit -m "Update flight weather history"
+          git diff --cached --quiet || git commit -m "Update weather data"
           git pull --rebase --autostash -X theirs   # if both changed a file, keep this run's copy
           git push
       - name: Package the web page
-        if: vars.PUBLISH_SITE == 'yes'
         uses: actions/upload-pages-artifact@v4
         with:
           path: site
 
-  # Off unless you add a repository variable named PUBLISH_SITE with the value yes.
-  # The web page is PUBLIC, even when the repository is private.
   publish:
     needs: update
-    if: vars.PUBLISH_SITE == 'yes'
     runs-on: ubuntu-latest
     permissions:
       pages: write
